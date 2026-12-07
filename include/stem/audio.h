@@ -337,6 +337,42 @@ struct AudioDescriptorStftResult {
                                         MutMatRef<f64> flux_out,
                                         MutMatRef<f64> final_cond = {}) noexcept;
 
+enum class SpectralFreqMetric : u8 {
+    Centroid = 0,
+    Spread,
+    Slope,
+    Kurtosis,
+    Skewness,
+};
+
+enum class SpectralMagMetric : u8 {
+    Decrease = 0,
+    Crest,
+    Entropy,
+    Flatness,
+};
+
+[[nodiscard]] Error spectral_freq_descriptor_batch(
+    SpectralFreqMetric metric, ArrayRef<f64> x, usize num_bins, usize num_frames,
+    usize num_channels, ArrayRef<f64> freqs, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error spectral_freq_descriptor_batch(
+    SpectralFreqMetric metric, ArrayRef<f64> x, usize num_bins, usize num_frames,
+    usize num_channels, ArrayRef<f64> freqs, MutMatRef<f32> out) noexcept;
+
+[[nodiscard]] Error spectral_mag_descriptor_batch(
+    SpectralMagMetric metric, ArrayRef<f64> x, usize num_bins, usize num_frames,
+    usize num_channels, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error spectral_mag_descriptor_batch(
+    SpectralMagMetric metric, ArrayRef<f64> x, usize num_bins, usize num_frames,
+    usize num_channels, MutMatRef<f32> out) noexcept;
+
+[[nodiscard]] Error spectral_rolloff_point_batch(
+    ArrayRef<f64> x, usize num_bins, usize num_frames, usize num_channels,
+    ArrayRef<f64> freqs, f64 percentile, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error spectral_rolloff_point_batch(
+    ArrayRef<f64> x, usize num_bins, usize num_frames, usize num_channels,
+    ArrayRef<f64> freqs, f64 percentile, MutMatRef<f32> out) noexcept;
+
 // ============================================================================
 // Framing, Cepstral Coefficients, Gammatone Filterbank, MFCC & GTCC (f64 & f32)
 // ============================================================================
@@ -391,6 +427,20 @@ enum class CepstralRectification : u8 {
                                           MutMatRef<f32> coeffs, Allocator* alloc = nullptr);
 [[nodiscard]] Error cepstral_coefficients(MatRef<f32> spectra, usize num_coeffs,
                                           CepstralRectification rect, MutMatRef<f32> coeffs,
+                                          Allocator* alloc = nullptr);
+
+// Paged 3-D volume overloads (`spectra` is `num_bands x num_frames x num_pages`,
+// `coeffs` is `num_frames x num_coeffs x num_pages`, building DCT-II basis once).
+[[nodiscard]] Error cepstral_coefficients(keel::VolRef<f64> spectra, usize num_coeffs,
+                                          keel::MutVolRef<f64> coeffs, Allocator* alloc = nullptr);
+[[nodiscard]] Error cepstral_coefficients(keel::VolRef<f64> spectra, usize num_coeffs,
+                                          CepstralRectification rect, keel::MutVolRef<f64> coeffs,
+                                          Allocator* alloc = nullptr);
+
+[[nodiscard]] Error cepstral_coefficients(keel::VolRef<f32> spectra, usize num_coeffs,
+                                          keel::MutVolRef<f32> coeffs, Allocator* alloc = nullptr);
+[[nodiscard]] Error cepstral_coefficients(keel::VolRef<f32> spectra, usize num_coeffs,
+                                          CepstralRectification rect, keel::MutVolRef<f32> coeffs,
                                           Allocator* alloc = nullptr);
 
 // Standard MFCC pipeline (30 ms periodic Hamming window, 20 ms overlap, 40-band Slaney Mel filterbank).

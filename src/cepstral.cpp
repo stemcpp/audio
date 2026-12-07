@@ -322,78 +322,27 @@ Error gammatone_filterbank(f64 sample_rate, ArrayRef<f64> center_freqs_hz, usize
     return Error::ok();
 }
 
-Error cepstral_coefficients(MatRef<f64> spectra, usize num_coeffs, MutMatRef<f64> coeffs,
-                            Allocator* alloc) {
-    return cepstral_coefficients(spectra, num_coeffs, CepstralRectification::Log, coeffs, alloc);
-}
+namespace {
 
-Error cepstral_coefficients(MatRef<f64> spectra, usize num_coeffs, CepstralRectification rect,
-                            MutMatRef<f64> coeffs, Allocator* alloc) {
-    if (num_coeffs <= 1 || !valid_rectification(rect) || spectra.empty()) {
+template <typename T>
+Error cepstral_coefficients_paged_impl(const T* s_ptr, usize num_bands, usize num_frames,
+                                       usize num_pages, usize num_coeffs,
+                                       CepstralRectification rect, T* c_ptr,
+                                       Allocator* alloc) {
+    if (num_coeffs <= 1 || !valid_rectification(rect) ||
+        num_bands == 0 || num_frames == 0 || num_pages == 0) {
         return ErrorCode::InvalidArgument;
     }
-    const usize num_bands = spectra.rows();
-    const usize num_frames = spectra.cols();
     if (mul_overflows(num_bands, num_frames) || mul_overflows(num_frames, num_coeffs) ||
-        mul_overflows(num_coeffs, num_bands) || coeffs.rows() != num_frames ||
-        coeffs.cols() != num_coeffs) {
+        mul_overflows(num_coeffs, num_bands)) {
         return ErrorCode::InvalidArgument;
     }
-    const usize in_total = num_bands * num_frames;
-    const f64* s_ptr = spectra.data();
-    f64* c_ptr = coeffs.data();
-
-    if (rect != CepstralRectification::None) {
-        for (usize i = 0; i < in_total; ++i) {
-            if (!(s_ptr[i] >= 0.0)) {
-                return ErrorCode::InvalidArgument;
-            }
-        }
-    }
-
-    ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> basis(num_coeffs * num_bands, scratch.allocator());
-    build_dct2_basis(num_bands, num_coeffs, basis.as_mut_ref());
-
-    const f64 log_floor = keel::log10(Limits<f64>::kMinPositive);
-    Array<f64> rectified(in_total, scratch.allocator());
-    for (usize i = 0; i < in_total; ++i) {
-        rectified[i] = rectify_value(s_ptr[i], rect, log_floor);
-    }
-
-    for (usize a = 0; a < num_frames; ++a) {
-        const usize s_base = a * num_bands;
-        for (usize k = 0; k < num_coeffs; ++k) {
-            f64 acc = 0.0;
-            for (usize l = 0; l < num_bands; ++l) {
-                acc += basis[k + l * num_coeffs] * rectified[s_base + l];
-            }
-            c_ptr[a + k * num_frames] = acc;
-        }
-    }
-    return Error::ok();
-}
-
-Error cepstral_coefficients(MatRef<f32> spectra, usize num_coeffs, MutMatRef<f32> coeffs,
-                            Allocator* alloc) {
-    return cepstral_coefficients(spectra, num_coeffs, CepstralRectification::Log, coeffs, alloc);
-}
-
-Error cepstral_coefficients(MatRef<f32> spectra, usize num_coeffs, CepstralRectification rect,
-                            MutMatRef<f32> coeffs, Allocator* alloc) {
-    if (num_coeffs <= 1 || !valid_rectification(rect) || spectra.empty()) {
+    const usize page_in = num_bands * num_frames;
+    const usize page_out = num_frames * num_coeffs;
+    if (mul_overflows(page_in, num_pages) || mul_overflows(page_out, num_pages)) {
         return ErrorCode::InvalidArgument;
     }
-    const usize num_bands = spectra.rows();
-    const usize num_frames = spectra.cols();
-    if (mul_overflows(num_bands, num_frames) || mul_overflows(num_frames, num_coeffs) ||
-        mul_overflows(num_coeffs, num_bands) || coeffs.rows() != num_frames ||
-        coeffs.cols() != num_coeffs) {
-        return ErrorCode::InvalidArgument;
-    }
-    const usize in_total = num_bands * num_frames;
-    const f32* s_ptr = spectra.data();
-    f32* c_ptr = coeffs.data();
+    const usize in_total = page_in * num_pages;
 
     if (rect != CepstralRectification::None) {
         for (usize i = 0; i < in_total; ++i) {
@@ -407,23 +356,91 @@ Error cepstral_coefficients(MatRef<f32> spectra, usize num_coeffs, CepstralRecti
     Array<f64> basis(num_coeffs * num_bands, scratch.allocator());
     build_dct2_basis(num_bands, num_coeffs, basis.as_mut_ref());
 
-    const f64 log_floor = keel::log10(as<f64>(Limits<f32>::kMinPositive));
-    Array<f32> rectified(in_total, scratch.allocator());
+    const f64 min_pos = IsSame<T, f32> ? as<f64>(Limits<f32>::kMinPositive)
+                                       : Limits<f64>::kMinPositive;
+    const f64 log_floor = keel::log10(min_pos);
+    Array<T> rectified(in_total, scratch.allocator());
     for (usize i = 0; i < in_total; ++i) {
-        rectified[i] = as<f32>(rectify_value(as<f64>(s_ptr[i]), rect, log_floor));
+        rectified[i] = as<T>(rectify_value(as<f64>(s_ptr[i]), rect, log_floor));
     }
 
-    for (usize a = 0; a < num_frames; ++a) {
-        const usize s_base = a * num_bands;
-        for (usize k = 0; k < num_coeffs; ++k) {
-            f32 acc = 0.0f;
-            for (usize l = 0; l < num_bands; ++l) {
-                acc += as<f32>(basis[k + l * num_coeffs]) * rectified[s_base + l];
+    for (usize pg = 0; pg < num_pages; ++pg) {
+        const T* rec_pg = rectified.data() + pg * page_in;
+        T* out_pg = c_ptr + pg * page_out;
+        for (usize a = 0; a < num_frames; ++a) {
+            const usize s_base = a * num_bands;
+            for (usize k = 0; k < num_coeffs; ++k) {
+                T acc = as<T>(0);
+                for (usize l = 0; l < num_bands; ++l) {
+                    acc += as<T>(basis[k + l * num_coeffs]) * rec_pg[s_base + l];
+                }
+                out_pg[a + k * num_frames] = acc;
             }
-            c_ptr[a + k * num_frames] = acc;
         }
     }
     return Error::ok();
+}
+
+} // namespace
+
+Error cepstral_coefficients(MatRef<f64> spectra, usize num_coeffs, MutMatRef<f64> coeffs,
+                            Allocator* alloc) {
+    return cepstral_coefficients(spectra, num_coeffs, CepstralRectification::Log, coeffs, alloc);
+}
+
+Error cepstral_coefficients(MatRef<f64> spectra, usize num_coeffs, CepstralRectification rect,
+                            MutMatRef<f64> coeffs, Allocator* alloc) {
+    if (spectra.empty() || coeffs.rows() != spectra.cols() || coeffs.cols() != num_coeffs) {
+        return ErrorCode::InvalidArgument;
+    }
+    return cepstral_coefficients_paged_impl<f64>(
+        spectra.data(), spectra.rows(), spectra.cols(), 1u, num_coeffs, rect, coeffs.data(), alloc);
+}
+
+Error cepstral_coefficients(MatRef<f32> spectra, usize num_coeffs, MutMatRef<f32> coeffs,
+                            Allocator* alloc) {
+    return cepstral_coefficients(spectra, num_coeffs, CepstralRectification::Log, coeffs, alloc);
+}
+
+Error cepstral_coefficients(MatRef<f32> spectra, usize num_coeffs, CepstralRectification rect,
+                            MutMatRef<f32> coeffs, Allocator* alloc) {
+    if (spectra.empty() || coeffs.rows() != spectra.cols() || coeffs.cols() != num_coeffs) {
+        return ErrorCode::InvalidArgument;
+    }
+    return cepstral_coefficients_paged_impl<f32>(
+        spectra.data(), spectra.rows(), spectra.cols(), 1u, num_coeffs, rect, coeffs.data(), alloc);
+}
+
+Error cepstral_coefficients(VolRef<f64> spectra, usize num_coeffs, MutVolRef<f64> coeffs,
+                            Allocator* alloc) {
+    return cepstral_coefficients(spectra, num_coeffs, CepstralRectification::Log, coeffs, alloc);
+}
+
+Error cepstral_coefficients(VolRef<f64> spectra, usize num_coeffs, CepstralRectification rect,
+                            MutVolRef<f64> coeffs, Allocator* alloc) {
+    if (spectra.empty() || coeffs.extent(0) != spectra.extent(1) ||
+        coeffs.extent(1) != num_coeffs || coeffs.extent(2) != spectra.extent(2)) {
+        return ErrorCode::InvalidArgument;
+    }
+    return cepstral_coefficients_paged_impl<f64>(
+        spectra.data(), spectra.extent(0), spectra.extent(1), spectra.extent(2), num_coeffs, rect,
+        coeffs.data(), alloc);
+}
+
+Error cepstral_coefficients(VolRef<f32> spectra, usize num_coeffs, MutVolRef<f32> coeffs,
+                            Allocator* alloc) {
+    return cepstral_coefficients(spectra, num_coeffs, CepstralRectification::Log, coeffs, alloc);
+}
+
+Error cepstral_coefficients(VolRef<f32> spectra, usize num_coeffs, CepstralRectification rect,
+                            MutVolRef<f32> coeffs, Allocator* alloc) {
+    if (spectra.empty() || coeffs.extent(0) != spectra.extent(1) ||
+        coeffs.extent(1) != num_coeffs || coeffs.extent(2) != spectra.extent(2)) {
+        return ErrorCode::InvalidArgument;
+    }
+    return cepstral_coefficients_paged_impl<f32>(
+        spectra.data(), spectra.extent(0), spectra.extent(1), spectra.extent(2), num_coeffs, rect,
+        coeffs.data(), alloc);
 }
 
 Error mfcc(ArrayRef<f64> x, f64 sample_rate, usize num_coeffs, MutMatRef<f64> coeffs,

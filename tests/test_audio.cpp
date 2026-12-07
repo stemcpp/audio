@@ -1048,6 +1048,51 @@ void test_batch_stft_and_mel() {
     CHECK(aud::audio_delta_batch(MatRef<f64>(ms.as_ref(), nf, 16u), 5u, {},
                                  MutMatRef<f64>(dm_out.as_mut_ref(), nf, 16u))
               .is_ok());
+
+    Array<f64> cen_out(st->num_frames, 0.0);
+    Array<f32> cen_f32(st->num_frames, 0.0f);
+    Array<f64> ent_out(st->num_frames, 0.0);
+    Array<f64> rof_out(st->num_frames, 0.0);
+    CHECK(aud::spectral_freq_descriptor_batch(
+              aud::SpectralFreqMetric::Centroid, st->x.as_ref(), st->num_bins, st->num_frames, 1u,
+              st->f.as_ref(), MutMatRef<f64>(cen_out.as_mut_ref(), st->num_frames, 1u))
+              .is_ok());
+    CHECK(aud::spectral_freq_descriptor_batch(
+              aud::SpectralFreqMetric::Centroid, st->x.as_ref(), st->num_bins, st->num_frames, 1u,
+              st->f.as_ref(), MutMatRef<f32>(cen_f32.as_mut_ref(), st->num_frames, 1u))
+              .is_ok());
+    CHECK(aud::spectral_mag_descriptor_batch(
+              aud::SpectralMagMetric::Entropy, st->x.as_ref(), st->num_bins, st->num_frames, 1u,
+              MutMatRef<f64>(ent_out.as_mut_ref(), st->num_frames, 1u))
+              .is_ok());
+    CHECK(aud::spectral_rolloff_point_batch(
+              st->x.as_ref(), st->num_bins, st->num_frames, 1u, st->f.as_ref(), 0.95,
+              MutMatRef<f64>(rof_out.as_mut_ref(), st->num_frames, 1u))
+              .is_ok());
+    CHECK_NEAR(cen_out[0], as<f64>(cen_f32[0]), 1e-4);
+    CHECK(ent_out[0] >= 0.0 && rof_out[0] >= 0.0);
+
+    // Paged 3-D cepstral_coefficients (f64 & f32) matches per-page 2-D calls
+    const usize n_bands = 8u, n_fr = 4u, n_pg = 2u, n_cc = 5u;
+    Array<f64> vol_in(n_bands * n_fr * n_pg, 1.0);
+    for (usize i = 0u; i < vol_in.size(); ++i) vol_in[i] = 0.5 + as<f64>(i % 7u);
+    Array<f64> vol_out(n_fr * n_cc * n_pg, 0.0), page0_ref(n_fr * n_cc, 0.0);
+    CHECK(aud::cepstral_coefficients(
+              VolRef<f64>(vol_in.as_ref(), n_bands, n_fr, n_pg), n_cc,
+              MutVolRef<f64>(vol_out.as_mut_ref(), n_fr, n_cc, n_pg))
+              .is_ok());
+    CHECK(aud::cepstral_coefficients(
+              MatRef<f64>(ArrayRef<f64>(vol_in.data(), n_bands * n_fr), n_bands, n_fr), n_cc,
+              MutMatRef<f64>(page0_ref.as_mut_ref(), n_fr, n_cc))
+              .is_ok());
+    for (usize i = 0u; i < n_fr * n_cc; ++i) {
+        CHECK_NEAR(vol_out[i], page0_ref[i], 1e-12);
+    }
+    Array<f32> vol_in_f32(n_bands * n_fr * n_pg, 1.0f), vol_out_f32(n_fr * n_cc * n_pg, 0.0f);
+    CHECK(aud::cepstral_coefficients(
+              VolRef<f32>(vol_in_f32.as_ref(), n_bands, n_fr, n_pg), n_cc,
+              MutVolRef<f32>(vol_out_f32.as_mut_ref(), n_fr, n_cc, n_pg))
+              .is_ok());
 }
 
 } // namespace

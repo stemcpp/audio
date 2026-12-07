@@ -905,4 +905,132 @@ Error spectral_flux_batch(ArrayRef<c64> x, usize num_bins, usize num_frames, usi
                                          flux_out, final_cond);
 }
 
+namespace {
+
+template <typename OutT, typename EvalFn>
+Error eval_descriptor_batch_impl(ArrayRef<f64> x, usize num_bins, usize num_frames,
+                                 usize num_channels, MutMatRef<OutT> out,
+                                 EvalFn&& eval_col) noexcept {
+    if (out.rows() != num_frames || out.cols() != num_channels) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (num_frames == 0u || num_channels == 0u) {
+        return Error::ok();
+    }
+    if (num_bins == 0u) {
+        keel::fill_n(out.data(), num_frames * num_channels, as<OutT>(0));
+        return Error::ok();
+    }
+    if (num_frames > Limits<usize>::kMax / num_channels) {
+        return ErrorCode::Overflow;
+    }
+    const usize total_cols = num_frames * num_channels;
+    if (num_bins > Limits<usize>::kMax / total_cols) {
+        return ErrorCode::Overflow;
+    }
+    if (x.size() < num_bins * total_cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    OutT* out_ptr = out.data();
+    const f64 nan_v = Limits<f64>::quiet_nan();
+    for (usize col = 0u; col < total_cols; ++col) {
+        const ArrayRef<f64> spec(x.data() + col * num_bins, num_bins);
+        const Result<f64> r = eval_col(spec);
+        out_ptr[col] = as<OutT>(r.is_ok() ? *r : nan_v);
+    }
+    return Error::ok();
+}
+
+template <typename OutT>
+Error spectral_freq_descriptor_batch_impl(SpectralFreqMetric metric, ArrayRef<f64> x,
+                                          usize num_bins, usize num_frames, usize num_channels,
+                                          ArrayRef<f64> freqs, MutMatRef<OutT> out) noexcept {
+    if (freqs.size() != num_bins) {
+        return ErrorCode::InvalidArgument;
+    }
+    return eval_descriptor_batch_impl<OutT>(
+        x, num_bins, num_frames, num_channels, out,
+        [metric, freqs](ArrayRef<f64> spec) noexcept -> Result<f64> {
+            switch (metric) {
+            case SpectralFreqMetric::Centroid: return spectral_centroid(spec, freqs);
+            case SpectralFreqMetric::Spread:   return spectral_spread(spec, freqs);
+            case SpectralFreqMetric::Slope:    return spectral_slope(spec, freqs);
+            case SpectralFreqMetric::Kurtosis: return spectral_kurtosis(spec, freqs);
+            case SpectralFreqMetric::Skewness: return spectral_skewness(spec, freqs);
+            }
+            return ErrorCode::InvalidArgument;
+        });
+}
+
+template <typename OutT>
+Error spectral_mag_descriptor_batch_impl(SpectralMagMetric metric, ArrayRef<f64> x,
+                                         usize num_bins, usize num_frames, usize num_channels,
+                                         MutMatRef<OutT> out) noexcept {
+    return eval_descriptor_batch_impl<OutT>(
+        x, num_bins, num_frames, num_channels, out,
+        [metric](ArrayRef<f64> spec) noexcept -> Result<f64> {
+            switch (metric) {
+            case SpectralMagMetric::Decrease: return spectral_decrease(spec);
+            case SpectralMagMetric::Crest:    return spectral_crest(spec);
+            case SpectralMagMetric::Entropy:  return spectral_entropy(spec);
+            case SpectralMagMetric::Flatness: return spectral_flatness(spec);
+            }
+            return ErrorCode::InvalidArgument;
+        });
+}
+
+} // namespace
+
+Error spectral_freq_descriptor_batch(SpectralFreqMetric metric, ArrayRef<f64> x, usize num_bins,
+                                     usize num_frames, usize num_channels, ArrayRef<f64> freqs,
+                                     MutMatRef<f64> out) noexcept {
+    return spectral_freq_descriptor_batch_impl<f64>(metric, x, num_bins, num_frames, num_channels,
+                                                    freqs, out);
+}
+
+Error spectral_freq_descriptor_batch(SpectralFreqMetric metric, ArrayRef<f64> x, usize num_bins,
+                                     usize num_frames, usize num_channels, ArrayRef<f64> freqs,
+                                     MutMatRef<f32> out) noexcept {
+    return spectral_freq_descriptor_batch_impl<f32>(metric, x, num_bins, num_frames, num_channels,
+                                                    freqs, out);
+}
+
+Error spectral_mag_descriptor_batch(SpectralMagMetric metric, ArrayRef<f64> x, usize num_bins,
+                                    usize num_frames, usize num_channels,
+                                    MutMatRef<f64> out) noexcept {
+    return spectral_mag_descriptor_batch_impl<f64>(metric, x, num_bins, num_frames, num_channels,
+                                                   out);
+}
+
+Error spectral_mag_descriptor_batch(SpectralMagMetric metric, ArrayRef<f64> x, usize num_bins,
+                                    usize num_frames, usize num_channels,
+                                    MutMatRef<f32> out) noexcept {
+    return spectral_mag_descriptor_batch_impl<f32>(metric, x, num_bins, num_frames, num_channels,
+                                                   out);
+}
+
+Error spectral_rolloff_point_batch(ArrayRef<f64> x, usize num_bins, usize num_frames,
+                                   usize num_channels, ArrayRef<f64> freqs, f64 percentile,
+                                   MutMatRef<f64> out) noexcept {
+    if (freqs.size() != num_bins) {
+        return ErrorCode::InvalidArgument;
+    }
+    return eval_descriptor_batch_impl<f64>(
+        x, num_bins, num_frames, num_channels, out, [freqs, percentile](ArrayRef<f64> spec) noexcept {
+            return spectral_rolloff_point(spec, freqs, percentile);
+        });
+}
+
+Error spectral_rolloff_point_batch(ArrayRef<f64> x, usize num_bins, usize num_frames,
+                                   usize num_channels, ArrayRef<f64> freqs, f64 percentile,
+                                   MutMatRef<f32> out) noexcept {
+    if (freqs.size() != num_bins) {
+        return ErrorCode::InvalidArgument;
+    }
+    return eval_descriptor_batch_impl<f32>(
+        x, num_bins, num_frames, num_channels, out, [freqs, percentile](ArrayRef<f64> spec) noexcept {
+            return spectral_rolloff_point(spec, freqs, percentile);
+        });
+}
+
 } // namespace stem::audio
