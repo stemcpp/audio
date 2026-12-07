@@ -1017,6 +1017,39 @@ i32 dump_reference(StringRef dir) {
     return 0;
 }
 
+void test_batch_stft_and_mel() {
+    constexpr f64 kFs = 8000.0;
+    constexpr usize kN = 800;
+    Array<f64> sig(kN, 0.0);
+    for (usize i = 0; i < kN; ++i) {
+        sig[i] = keel::sin(kTau * 440.0 * as<f64>(i) / kFs);
+    }
+    const usize nf = aud::audio_frame_count(kN, kFs, 0.03, 0.02);
+    Array<f64> ms(16u * nf, 0.0), mf(16u, 0.0), mt(nf, 0.0);
+    CHECK(aud::mel_spectrogram(sig.as_ref(), kFs, 16u,
+                               MutMatRef<f64>(ms.as_mut_ref(), 16u, nf),
+                               mf.as_mut_ref(), mt.as_mut_ref())
+              .is_ok());
+    CHECK(mf[15] > mf[0] && mt[nf - 1u] > 0.0);
+
+    Array<f64> win(128u, 1.0);
+    auto st = aud::descriptor_stft(MatRef<f64>(sig.as_ref(), kN, 1u), kFs, win.as_ref(), 64u, 128u,
+                                   0.0, 4000.0, false);
+    CHECK(st.is_ok());
+    CHECK(st->num_bins == 65u && st->num_frames > 1u);
+
+    Array<f64> flux(st->num_frames, 0.0);
+    CHECK(aud::spectral_flux_batch(st->x.as_ref(), st->num_bins, st->num_frames, 1u, 2.0, {},
+                                   MutMatRef<f64>(flux.as_mut_ref(), st->num_frames, 1u))
+              .is_ok());
+    CHECK(flux[0] == 0.0);
+
+    Array<f64> dm_out(16u * nf, 0.0);
+    CHECK(aud::audio_delta_batch(MatRef<f64>(ms.as_ref(), nf, 16u), 5u, {},
+                                 MutMatRef<f64>(dm_out.as_mut_ref(), nf, 16u))
+              .is_ok());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1032,6 +1065,7 @@ int main(int argc, char** argv) {
     test_units_layouts_and_mixdown();
     test_weighting_and_ebu_r128();
     test_f32_overloads();
+    test_batch_stft_and_mel();
 
     if (g_failures == 0) {
         keel::println("ALL stem::audio TESTS PASSED");

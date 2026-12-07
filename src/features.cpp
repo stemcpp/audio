@@ -2,6 +2,8 @@
 
 #include "keel/arena.h"
 #include "keel/array.h"
+#include "keel/complex.h"
+#include "keel/fft.h"
 #include "keel/math.h"
 
 using namespace keel;
@@ -243,6 +245,109 @@ Error audio_delta(ArrayRef<f32> x, usize window_length, ArrayRef<f32> zi, MutArr
     }
     for (usize i = 0; i < zf64.size(); ++i) {
         zf[i] = as<f32>(zf64[i]);
+    }
+    return Error::ok();
+}
+
+Error audio_delta_batch(MatRef<f64> x, usize window_length, ArrayRef<f64> zi, MutMatRef<f64> y,
+                        MutMatRef<f64> zf, Allocator* alloc) {
+    if (window_length < 3u || (window_length & 1u) == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize rows = x.rows();
+    const usize cols = x.cols();
+    if (y.rows() != rows || y.cols() != cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize state_len = window_length - 1u;
+    const bool have_zi = !zi.empty();
+    const bool single_zi = have_zi && (zi.size() == state_len);
+    if (have_zi && !single_zi && zi.size() != state_len * cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool have_zf = (zf.rows() != 0u || zf.cols() != 0u);
+    if (have_zf && (zf.rows() != state_len || zf.cols() != cols)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (rows == 0u || cols == 0u) {
+        return Error::ok();
+    }
+    const f64* x_ptr = x.data();
+    f64* y_ptr = y.data();
+    f64* zf_ptr = have_zf ? zf.data() : nullptr;
+    for (usize c = 0u; c < cols; ++c) {
+        const ArrayRef<f64> zi_col =
+            !have_zi ? ArrayRef<f64>{}
+                     : (single_zi ? zi : ArrayRef<f64>(zi.data() + c * state_len, state_len));
+        const MutArrayRef<f64> zf_col =
+            have_zf ? MutArrayRef<f64>(zf_ptr + c * state_len, state_len) : MutArrayRef<f64>{};
+        KEEL_TRY(audio_delta(ArrayRef<f64>(x_ptr + c * rows, rows), window_length, zi_col,
+                             MutArrayRef<f64>(y_ptr + c * rows, rows), zf_col, alloc));
+    }
+    return Error::ok();
+}
+
+Error mel_spectrogram(ArrayRef<f64> x, f64 sample_rate, usize num_bands, MutMatRef<f64> s_out,
+                      MutArrayRef<f64> f_out, MutArrayRef<f64> t_out, Allocator* alloc) {
+    if (!(sample_rate > 0.0) || !keel::is_finite(sample_rate) || num_bands == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = x.size();
+    const usize win_len = as<usize>(keel::round(sample_rate * 0.03));
+    const usize overlap = as<usize>(keel::round(sample_rate * 0.02));
+    const usize hop = (win_len > overlap) ? (win_len - overlap) : 1u;
+    const usize fft_len = win_len;
+    const usize h = fft_len / 2u + 1u;
+    const usize num_frames = (n >= win_len && win_len > 0u) ? ((n - win_len) / hop + 1u) : 0u;
+
+    if (s_out.rows() != num_bands || s_out.cols() != num_frames || f_out.size() < num_bands ||
+        t_out.size() < num_frames) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (num_frames == 0u || win_len == 0u) {
+        return Error::ok();
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> win(win_len, 0.0, scratch.allocator());
+    hamming_periodic(win.as_mut_ref());
+    f64 sum_w = 0.0;
+    for (usize i = 0u; i < win_len; ++i) sum_w += win[i];
+    const f64 scale = keel::sqrt(0.5 * sum_w * sum_w);
+    if (scale > 0.0) {
+        const f64 inv_scale = 1.0 / scale;
+        for (usize i = 0u; i < win_len; ++i) win[i] *= inv_scale;
+    }
+
+    Array<f64> fb(num_bands * h, 0.0, scratch.allocator());
+    KEEL_TRY(mel_filterbank(sample_rate, num_bands, fft_len,
+                            MutMatRef<f64>(fb.as_mut_ref(), num_bands, h), f_out));
+
+    for (usize f = 0u; f < num_frames; ++f) {
+        t_out[f] = (as<f64>(f * hop) + as<f64>(win_len) * 0.5) / sample_rate;
+    }
+
+    Array<f64> frame(win_len, 0.0, scratch.allocator());
+    Array<c64> spec(fft_len, c64(0.0, 0.0), scratch.allocator());
+    Array<f64> pow_half(h, 0.0, scratch.allocator());
+    f64* s_ptr = s_out.data();
+
+    for (usize f = 0u; f < num_frames; ++f) {
+        const usize start = f * hop;
+        for (usize i = 0u; i < win_len; ++i) {
+            frame[i] = x[start + i] * win[i];
+        }
+        KEEL_TRY(keel::fft::fft_1d_real(frame.as_ref(), spec.as_mut_ref(), scratch.allocator()));
+        for (usize k = 0u; k < h; ++k) {
+            pow_half[k] = keel::norm(spec[k]);
+        }
+        for (usize b = 0u; b < num_bands; ++b) {
+            f64 acc = 0.0;
+            for (usize k = 0u; k < h; ++k) {
+                acc += fb[b + k * num_bands] * pow_half[k];
+            }
+            s_ptr[b + f * num_bands] = acc;
+        }
     }
     return Error::ok();
 }

@@ -290,6 +290,53 @@ void hamming_periodic(MutArrayRef<f32> out) noexcept;
                                 MutArrayRef<f32> y, MutArrayRef<f32> zf = {},
                                 Allocator* alloc = nullptr);
 
+// Multi-channel Furui causal regression delta (`x` is `rows x cols` column-major).
+// `zi` may be empty (zero state), length `window_length - 1` (broadcast to all channels),
+// or length `(window_length - 1) * cols`. `zf` may be empty or `(window_length - 1) x cols`.
+[[nodiscard]] Error audio_delta_batch(MatRef<f64> x, usize window_length, ArrayRef<f64> zi,
+                                      MutMatRef<f64> y, MutMatRef<f64> zf = {},
+                                      Allocator* alloc = nullptr);
+
+// Complete Mel power spectrogram (30 ms periodic Hamming window, 20 ms overlap, power-normalized).
+// `s_out` is `num_bands x num_frames` column-major, `f_out` length `num_bands`, `t_out` length `num_frames`.
+[[nodiscard]] Error mel_spectrogram(ArrayRef<f64> x, f64 sample_rate, usize num_bands,
+                                    MutMatRef<f64> s_out, MutArrayRef<f64> f_out,
+                                    MutArrayRef<f64> t_out, Allocator* alloc = nullptr);
+
+struct AudioDescriptorStftResult {
+    Array<f64> x; // num_bins x (num_frames * num_channels) column-major
+    Array<f64> f; // num_bins
+    usize num_bins = 0;
+    usize num_frames = 0;
+    usize num_channels = 0;
+
+    AudioDescriptorStftResult() noexcept = default;
+    explicit AudioDescriptorStftResult(Allocator* alloc) noexcept : x(alloc), f(alloc) {}
+    AudioDescriptorStftResult(Array<f64> x_in, Array<f64> f_in, usize nb, usize nf,
+                              usize nc) noexcept
+        : x(keel::move(x_in)),
+          f(keel::move(f_in)),
+          num_bins(nb),
+          num_frames(nf),
+          num_channels(nc) {}
+};
+
+// Multi-channel one-sided STFT power/magnitude spectrum for spectral descriptors over `[range_lo, range_hi]`.
+[[nodiscard]] Result<AudioDescriptorStftResult> descriptor_stft(
+    MatRef<f64> x, f64 sample_rate, ArrayRef<f64> window, usize overlap, usize nfft, f64 range_lo,
+    f64 range_hi, bool magnitude, Allocator* alloc = nullptr);
+
+// Multi-frame, multi-channel spectral flux (`x` has `num_bins * num_frames * num_channels` elements,
+// `flux_out` is `num_frames x num_channels`, optional `init_cond` & `final_cond` are `num_bins x num_channels`).
+[[nodiscard]] Error spectral_flux_batch(ArrayRef<f64> x, usize num_bins, usize num_frames,
+                                        usize num_channels, f64 norm_p, ArrayRef<f64> init_cond,
+                                        MutMatRef<f64> flux_out,
+                                        MutMatRef<f64> final_cond = {}) noexcept;
+[[nodiscard]] Error spectral_flux_batch(ArrayRef<c64> x, usize num_bins, usize num_frames,
+                                        usize num_channels, f64 norm_p, ArrayRef<f64> init_cond,
+                                        MutMatRef<f64> flux_out,
+                                        MutMatRef<f64> final_cond = {}) noexcept;
+
 // ============================================================================
 // Framing, Cepstral Coefficients, Gammatone Filterbank, MFCC & GTCC (f64 & f32)
 // ============================================================================

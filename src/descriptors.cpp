@@ -2,6 +2,8 @@
 
 #include "keel/arena.h"
 #include "keel/array.h"
+#include "keel/complex.h"
+#include "keel/fft.h"
 #include "keel/math.h"
 
 using namespace keel;
@@ -748,5 +750,159 @@ Result<f32> spectral_flux_c32(ArrayRef<c32> current, ArrayRef<c32> previous, f32
 }
 
 } // namespace detail
+
+Result<AudioDescriptorStftResult> descriptor_stft(MatRef<f64> x, f64 sample_rate,
+                                                  ArrayRef<f64> window, usize overlap, usize nfft,
+                                                  f64 range_lo, f64 range_hi, bool magnitude,
+                                                  Allocator* alloc) {
+    const usize x_len = x.rows();
+    const usize num_chan = x.cols();
+    const usize win_len = window.size();
+    if (!(sample_rate > 0.0) || !keel::is_finite(sample_rate) || win_len == 0u ||
+        overlap >= win_len || nfft < win_len || nfft < 2u || !(range_lo <= range_hi)) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize hop = win_len - overlap;
+    const usize num_frames = (x_len >= win_len) ? ((x_len - win_len) / hop + 1u) : 0u;
+    const usize bin_low = as<usize>(keel::ceil(range_lo * as<f64>(nfft) / sample_rate + 1.0));
+    const usize bin_high = as<usize>(keel::floor(range_hi * as<f64>(nfft) / sample_rate + 1.0));
+    const usize m_bins = (bin_high >= bin_low && bin_low >= 1u) ? (bin_high - bin_low + 1u) : 0u;
+
+    Array<f64> s_mat(m_bins * num_frames * num_chan, 0.0, alloc);
+    Array<f64> f_vec(m_bins, 0.0, alloc);
+    if (num_frames == 0u || m_bins == 0u || num_chan == 0u) {
+        return AudioDescriptorStftResult{keel::move(s_mat), keel::move(f_vec), m_bins, num_frames,
+                                         num_chan};
+    }
+
+    for (usize k = 0u; k < m_bins; ++k) {
+        f_vec[k] = (sample_rate / as<f64>(nfft)) * as<f64>(bin_low - 1u + k);
+    }
+    if ((nfft % 2u) != 0u && bin_high == nfft / 2u + 1u) {
+        f_vec[m_bins - 1u] = sample_rate * as<f64>(nfft - 1u) / (2.0 * as<f64>(nfft));
+    }
+
+    f64 win_sum = 0.0;
+    for (usize i = 0u; i < win_len; ++i) win_sum += window[i];
+    const f64 inv_pow = (win_sum != 0.0) ? (1.0 / (0.5 * win_sum * win_sum)) : 0.0;
+    const f64 mag_scl = (win_sum != 0.0) ? (2.0 / win_sum) : 0.0;
+    const bool halve_dc = (bin_low == 1u);
+    const bool halve_nyq = (bin_high == nfft / 2u + 1u) && ((nfft % 2u) == 0u);
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> padded_frame(nfft, 0.0, scratch.allocator());
+    Array<c64> spec(nfft, c64(0.0, 0.0), scratch.allocator());
+    const f64* x_ptr = x.data();
+    f64* s_ptr = s_mat.data();
+
+    for (usize c = 0u; c < num_chan; ++c) {
+        for (usize f = 0u; f < num_frames; ++f) {
+            const usize start = f * hop;
+            for (usize i = 0u; i < win_len; ++i) {
+                padded_frame[i] = x_ptr[c * x_len + start + i] * window[i];
+            }
+            for (usize i = win_len; i < nfft; ++i) {
+                padded_frame[i] = 0.0;
+            }
+            KEEL_TRY(keel::fft::fft_1d_real(padded_frame.as_ref(), spec.as_mut_ref(),
+                                            scratch.allocator()));
+            f64* col = s_ptr + (c * num_frames + f) * m_bins;
+            for (usize k = 0u; k < m_bins; ++k) {
+                const f64 p = keel::norm(spec[bin_low - 1u + k]);
+                col[k] = magnitude ? (mag_scl * keel::sqrt(p)) : (p * inv_pow);
+            }
+            if (halve_dc) col[0] *= 0.5;
+            if (halve_nyq) col[m_bins - 1u] *= 0.5;
+        }
+    }
+    return AudioDescriptorStftResult{keel::move(s_mat), keel::move(f_vec), m_bins, num_frames,
+                                     num_chan};
+}
+
+namespace {
+
+template <typename T>
+Error spectral_flux_batch_impl(ArrayRef<T> x, usize num_bins, usize num_frames, usize num_channels,
+                               f64 norm_p, ArrayRef<f64> init_cond, MutMatRef<f64> flux_out,
+                               MutMatRef<f64> final_cond) noexcept {
+    if (norm_p <= 0.0 || flux_out.rows() != num_frames || flux_out.cols() != num_channels) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (num_bins == 0u || num_frames == 0u || num_channels == 0u) {
+        return Error::ok();
+    }
+    if (x.size() < num_bins * num_frames * num_channels) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool have_ic = !init_cond.empty();
+    if (have_ic && init_cond.size() != num_bins * num_channels) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool have_fc = (final_cond.rows() != 0u || final_cond.cols() != 0u);
+    if (have_fc && (final_cond.rows() != num_bins || final_cond.cols() != num_channels)) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const f64 inv_p = 1.0 / norm_p;
+    f64* out_ptr = flux_out.data();
+    f64* fc_ptr = have_fc ? final_cond.data() : nullptr;
+
+    auto read_mag = [&](usize idx) noexcept -> f64 {
+        if constexpr (IsSame<T, c64>) {
+            return keel::abs(x[idx]);
+        } else {
+            return x[idx];
+        }
+    };
+
+    for (usize c = 0u; c < num_channels; ++c) {
+        const usize first = (c * num_frames) * num_bins;
+        f64 r0 = 0.0;
+        if (have_ic) {
+            f64 s = 0.0;
+            for (usize i = 0u; i < num_bins; ++i) {
+                const f64 diff = keel::abs(read_mag(first + i) - init_cond[c * num_bins + i]);
+                s += (norm_p == 1.0) ? diff : ((norm_p == 2.0) ? (diff * diff) : keel::pow(diff, norm_p));
+            }
+            r0 = (norm_p == 1.0) ? s : ((norm_p == 2.0) ? keel::sqrt(s) : keel::pow(s, inv_p));
+        }
+        out_ptr[c * num_frames] = r0;
+        for (usize fr = 1u; fr < num_frames; ++fr) {
+            const usize cur_base = (c * num_frames + fr) * num_bins;
+            const usize prv_base = (c * num_frames + fr - 1u) * num_bins;
+            f64 s = 0.0;
+            for (usize i = 0u; i < num_bins; ++i) {
+                const f64 diff = keel::abs(x[cur_base + i] - x[prv_base + i]);
+                s += (norm_p == 1.0) ? diff : ((norm_p == 2.0) ? (diff * diff) : keel::pow(diff, norm_p));
+            }
+            out_ptr[c * num_frames + fr] =
+                (norm_p == 1.0) ? s : ((norm_p == 2.0) ? keel::sqrt(s) : keel::pow(s, inv_p));
+        }
+        if (have_fc) {
+            const usize last = (c * num_frames + num_frames - 1u) * num_bins;
+            for (usize i = 0u; i < num_bins; ++i) {
+                fc_ptr[c * num_bins + i] = read_mag(last + i);
+            }
+        }
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error spectral_flux_batch(ArrayRef<f64> x, usize num_bins, usize num_frames, usize num_channels,
+                          f64 norm_p, ArrayRef<f64> init_cond, MutMatRef<f64> flux_out,
+                          MutMatRef<f64> final_cond) noexcept {
+    return spectral_flux_batch_impl<f64>(x, num_bins, num_frames, num_channels, norm_p, init_cond,
+                                         flux_out, final_cond);
+}
+
+Error spectral_flux_batch(ArrayRef<c64> x, usize num_bins, usize num_frames, usize num_channels,
+                          f64 norm_p, ArrayRef<f64> init_cond, MutMatRef<f64> flux_out,
+                          MutMatRef<f64> final_cond) noexcept {
+    return spectral_flux_batch_impl<c64>(x, num_bins, num_frames, num_channels, norm_p, init_cond,
+                                         flux_out, final_cond);
+}
 
 } // namespace stem::audio
