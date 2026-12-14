@@ -352,4 +352,191 @@ Error mel_spectrogram(ArrayRef<f64> x, f64 sample_rate, usize num_bands, MutMatR
     return Error::ok();
 }
 
+Error mel_spectrogram_batch(MatRef<f64> x, f64 sample_rate, const MelSpectrogramOptions& opts,
+                            MutVolRef<f64> s_out, MutArrayRef<f64> f_out, MutArrayRef<f64> t_out,
+                            Allocator* alloc) {
+    if (!(sample_rate > 0.0) || !keel::is_finite(sample_rate) || opts.num_bands == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = x.rows();
+    const usize num_chan = x.cols();
+    const bool use_def_win = opts.window.empty();
+    const usize win_len = use_def_win ? as<usize>(keel::round(sample_rate * 0.03))
+                                      : opts.window.size();
+    if (win_len == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    usize overlap = 0u;
+    if (opts.overlap == Limits<usize>::kMax) {
+        overlap = use_def_win ? as<usize>(keel::round(sample_rate * 0.02))
+                              : as<usize>(keel::round(as<f64>(win_len) * 0.5));
+        if (overlap >= win_len) {
+            overlap = win_len - 1u;
+        }
+    } else {
+        overlap = opts.overlap;
+        if (overlap >= win_len) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    const usize fft_len = (opts.fft_len == 0u) ? win_len : opts.fft_len;
+    if (fft_len < win_len || fft_len < 2u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 freq_lo = opts.freq_lo;
+    const f64 freq_hi = (opts.freq_hi < 0.0) ? (sample_rate * 0.5) : opts.freq_hi;
+    if (!keel::is_finite(freq_lo) || !keel::is_finite(freq_hi) || freq_lo < 0.0 ||
+        !(freq_lo < freq_hi) || freq_hi > sample_rate * 0.5 + 1e-9) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize hop = win_len - overlap;
+    const usize num_frames = (n >= win_len) ? ((n - win_len) / hop + 1u) : 0u;
+    const usize num_bands = opts.num_bands;
+    const usize h = fft_len / 2u + 1u;
+
+    if (s_out.extent(0) != num_bands || s_out.extent(1) != num_frames ||
+        s_out.extent(2) != num_chan || f_out.size() < num_bands ||
+        t_out.size() < num_frames) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> edges_m(num_bands + 2u, 0.0, scratch.allocator());
+    Array<f64> edges_f(num_bands + 2u, 0.0, scratch.allocator());
+    const f64 m_lo = hz_to_mel(freq_lo, opts.mel_style);
+    const f64 m_hi = hz_to_mel(freq_hi, opts.mel_style);
+    const f64 m_step = (m_hi - m_lo) / as<f64>(num_bands + 1u);
+    for (usize j = 0u; j < num_bands + 2u; ++j) {
+        edges_m[j] = m_lo + m_step * as<f64>(j);
+        edges_f[j] = mel_to_hz(edges_m[j], opts.mel_style);
+    }
+    for (usize b = 0u; b < num_bands; ++b) {
+        f_out[b] = edges_f[b + 1u];
+    }
+    for (usize f = 0u; f < num_frames; ++f) {
+        t_out[f] = (as<f64>(f * hop) + as<f64>(win_len) * 0.5) / sample_rate;
+    }
+    if (num_frames == 0u || num_chan == 0u) {
+        return Error::ok();
+    }
+
+    Array<f64> win(win_len, 0.0, scratch.allocator());
+    if (use_def_win) {
+        hamming_periodic(win.as_mut_ref());
+    } else {
+        for (usize i = 0u; i < win_len; ++i) {
+            win[i] = opts.window[i];
+        }
+    }
+    if (opts.window_norm) {
+        f64 sum_w = 0.0;
+        for (usize i = 0u; i < win_len; ++i) {
+            sum_w += win[i];
+        }
+        const f64 scale = (opts.spectrum_type == MelSpectrumType::Power)
+            ? keel::sqrt(0.5 * sum_w * sum_w)
+            : (0.5 * sum_w);
+        if (scale > 0.0) {
+            const f64 inv_scale = 1.0 / scale;
+            for (usize i = 0u; i < win_len; ++i) {
+                win[i] *= inv_scale;
+            }
+        }
+    }
+
+    Array<f64> fb(num_bands * h, 0.0, scratch.allocator());
+    Array<f64> k_mel(opts.fb_domain == FilterBankDomain::Warped ? h : 0u, 0.0, scratch.allocator());
+    const f64 fft_f = as<f64>(fft_len);
+    if (opts.fb_domain == FilterBankDomain::Warped) {
+        for (usize k = 0u; k < h; ++k) {
+            k_mel[k] = hz_to_mel(as<f64>(k) * sample_rate / fft_f, opts.mel_style);
+        }
+    }
+
+    for (usize b = 0u; b < num_bands; ++b) {
+        const f64 lo = (opts.fb_domain == FilterBankDomain::Warped) ? edges_m[b] : edges_f[b];
+        const f64 ce = (opts.fb_domain == FilterBankDomain::Warped) ? edges_m[b + 1u] : edges_f[b + 1u];
+        const f64 hi = (opts.fb_domain == FilterBankDomain::Warped) ? edges_m[b + 2u] : edges_f[b + 2u];
+        f64 row_sum = 0.0;
+        for (usize k = 0u; k < h; ++k) {
+            const f64 pos = (opts.fb_domain == FilterBankDomain::Warped)
+                ? k_mel[k]
+                : (as<f64>(k) * sample_rate / fft_f);
+            f64 val = 0.0;
+            if (pos >= lo && pos <= ce && ce > lo) {
+                val = (pos - lo) / (ce - lo);
+            } else if (pos > ce && pos <= hi && hi > ce) {
+                val = (hi - pos) / (hi - ce);
+            }
+            fb[b + k * num_bands] = val;
+            row_sum += val;
+        }
+        f64 norm_scale = 1.0;
+        if (opts.fb_norm == FilterBankNorm::Bandwidth) {
+            const f64 bw = edges_f[b + 2u] - edges_f[b];
+            norm_scale = (bw > 0.0) ? (2.0 / bw) : 1.0;
+        } else if (opts.fb_norm == FilterBankNorm::Area) {
+            norm_scale = (row_sum > 0.0) ? (1.0 / row_sum) : 1.0;
+        }
+        if (norm_scale != 1.0) {
+            for (usize k = 0u; k < h; ++k) {
+                fb[b + k * num_bands] *= norm_scale;
+            }
+        }
+    }
+
+    KEEL_TRY_ASSIGN(fft::FftPlan1D plan, fft::FftPlan1D::create(fft_len, scratch.allocator()));
+    Array<f64> frame(fft_len, 0.0, scratch.allocator());
+    Array<c64> half_spec(h, c64(0.0, 0.0), scratch.allocator());
+    Array<f64> spec_val(h, 0.0, scratch.allocator());
+    const f64 log_floor = keel::log10(Limits<f64>::kMinPositive);
+    f64* s_ptr = s_out.data();
+    const usize page_stride = num_bands * num_frames;
+    const f64* x_ptr = x.data();
+
+    for (usize ch = 0u; ch < num_chan; ++ch) {
+        const f64* x_ch = x_ptr + ch * n;
+        f64* s_ch = s_ptr + ch * page_stride;
+        for (usize f = 0u; f < num_frames; ++f) {
+            const usize start = f * hop;
+            for (usize i = 0u; i < win_len; ++i) {
+                frame[i] = x_ch[start + i] * win[i];
+            }
+            for (usize i = win_len; i < fft_len; ++i) {
+                frame[i] = 0.0;
+            }
+            KEEL_TRY(plan.exec_rfft(frame.as_ref(), half_spec.as_mut_ref()));
+            if (opts.spectrum_type == MelSpectrumType::Power) {
+                for (usize k = 0u; k < h; ++k) {
+                    spec_val[k] = keel::norm(half_spec[k]);
+                }
+            } else {
+                for (usize k = 0u; k < h; ++k) {
+                    spec_val[k] = keel::abs(half_spec[k]);
+                }
+            }
+            f64* out_col = s_ch + f * num_bands;
+            for (usize b = 0u; b < num_bands; ++b) {
+                out_col[b] = 0.0;
+            }
+            for (usize k = 0u; k < h; ++k) {
+                const f64 sk = spec_val[k];
+                const f64* fb_col = fb.data() + k * num_bands;
+                for (usize b = 0u; b < num_bands; ++b) {
+                    out_col[b] += fb_col[b] * sk;
+                }
+            }
+            if (opts.apply_log) {
+                for (usize b = 0u; b < num_bands; ++b) {
+                    out_col[b] = (out_col[b] > 0.0)
+                        ? keel::max(log_floor, keel::log10(out_col[b]))
+                        : log_floor;
+                }
+            }
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::audio

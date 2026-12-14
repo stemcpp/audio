@@ -93,10 +93,86 @@ void partial_power_lags(const f64* x, usize len, usize max_lag, f64* p_out) noex
     for (usize k = 0; k < max_lag; ++k) {
         f64 s = 0.0;
         for (usize n = 0; n + k < len; ++n) {
-            const f64 v = x[n + k];
+            const f64 v = x[n];
             s += v * v;
         }
         p_out[k] = s;
+    }
+}
+
+[[nodiscard]] Error make_custom_frame_spec(usize n, f64 fs, usize custom_win, usize custom_ovl,
+                                         f64 def_win_sec, f64 def_ovl_sec,
+                                         FrameSpec& out) noexcept {
+    if (!(fs > 0.0) || !keel::is_finite(fs)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool use_def_win = (custom_win == 0u);
+    usize win_len = use_def_win ? as<usize>(keel::round(fs * def_win_sec)) : custom_win;
+    if (win_len == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    usize ovl = 0u;
+    if (custom_ovl == Limits<usize>::kMax) {
+        ovl = use_def_win ? as<usize>(keel::round(fs * def_ovl_sec))
+                          : as<usize>(keel::round(as<f64>(win_len) * 0.5));
+        if (ovl >= win_len) {
+            ovl = win_len - 1u;
+        }
+    } else {
+        ovl = custom_ovl;
+        if (ovl >= win_len) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    out.win_len = win_len;
+    out.overlap = ovl;
+    out.hop = win_len - ovl;
+    out.num_frames = (n >= win_len) ? ((n - win_len) / out.hop + 1u) : 0u;
+    return Error::ok();
+}
+
+void median_filter_truncate_col(const f64* in, f64* out, usize n, usize win_len,
+                                Allocator* scratch_alloc) {
+    if (win_len <= 1u || n == 0u) {
+        for (usize i = 0u; i < n; ++i) {
+            out[i] = in[i];
+        }
+        return;
+    }
+    const usize half = win_len / 2u;
+    ArenaTemp scratch = keel::get_scratch(scratch_alloc);
+    Array<f64> tmp(win_len, 0.0, scratch.allocator());
+    for (usize i = 0u; i < n; ++i) {
+        const usize lo = (i > half) ? (i - half) : 0u;
+        const usize hi = (i + half + 1u < n) ? (i + half + 1u) : n;
+        const usize cnt = hi - lo;
+        bool has_nan = false;
+        for (usize j = 0u; j < cnt; ++j) {
+            const f64 v = in[lo + j];
+            if (keel::is_nan(v)) {
+                has_nan = true;
+                break;
+            }
+            tmp[j] = v;
+        }
+        if (has_nan) {
+            out[i] = kNaN;
+            continue;
+        }
+        for (usize a = 1u; a < cnt; ++a) {
+            const f64 key = tmp[a];
+            usize b = a;
+            while (b > 0u && tmp[b - 1u] > key) {
+                tmp[b] = tmp[b - 1u];
+                --b;
+            }
+            tmp[b] = key;
+        }
+        if ((cnt & 1u) != 0u) {
+            out[i] = tmp[cnt / 2u];
+        } else {
+            out[i] = 0.5 * (tmp[cnt / 2u - 1u] + tmp[cnt / 2u]);
+        }
     }
 }
 
@@ -186,16 +262,13 @@ Error pitch_ncf(ArrayRef<f64> x, f64 fs, f64 min_f, f64 max_f, const FrameSpec& 
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> win(sp.win_len, scratch.allocator());
-    hamming_periodic(win.as_mut_ref());
     Array<f64> frame(sp.win_len, scratch.allocator());
     Array<f64> r_buf(max_lag + 1, scratch.allocator());
-    Array<f64> p_buf(max_lag + 1, scratch.allocator());
 
     for (usize f = 0; f < sp.num_frames; ++f) {
         const usize start = f * sp.hop;
         for (usize i = 0; i < sp.win_len; ++i) {
-            frame[i] = x[start + i] * win[i];
+            frame[i] = x[start + i];
         }
         const f64 max_x = frame_max_abs(frame.data(), sp.win_len);
         if (keel::is_nan(max_x)) {
@@ -209,38 +282,16 @@ Error pitch_ncf(ArrayRef<f64> x, f64 fs, f64 min_f, f64 max_f, const FrameSpec& 
             }
         }
         autocorr_lags(frame.data(), sp.win_len, max_lag + 1, r_buf.data());
-        partial_power_lags(frame.data(), sp.win_len, max_lag + 1, p_buf.data());
 
-        const f64 sqrt_total = keel::sqrt(keel::max(0.0, r_buf[0]));
-        f64 best_val = -1.0;
+        f64 best_val = -Limits<f64>::infinity();
         usize best_lag = min_lag;
         for (usize k = min_lag; k <= max_lag; ++k) {
-            const f64 denom = sqrt_total * keel::sqrt(keel::max(0.0, p_buf[k])) + 1e-300;
-            const f64 g = r_buf[k] / denom;
-            if (g > best_val) {
-                best_val = g;
+            if (r_buf[k] > best_val) {
+                best_val = r_buf[k];
                 best_lag = k;
             }
         }
-
-        f64 shift = 0.0;
-        if (best_lag > min_lag && best_lag < max_lag) {
-            const f64 a =
-                r_buf[best_lag - 1] /
-                (sqrt_total * keel::sqrt(keel::max(0.0, p_buf[best_lag - 1])) + 1e-300);
-            const f64 b = best_val;
-            const f64 c =
-                r_buf[best_lag + 1] /
-                (sqrt_total * keel::sqrt(keel::max(0.0, p_buf[best_lag + 1])) + 1e-300);
-            const f64 denom = 2.0 * (2.0 * b - c - a);
-            if (denom > 1e-12) {
-                shift = -(a - c) / denom;
-                if (shift < -0.5) shift = -0.5;
-                if (shift > 0.5) shift = 0.5;
-            }
-        }
-        const f64 lag = as<f64>(best_lag) + shift;
-        f0_out[f] = (lag > 0.0) ? (fs / lag) : 0.0;
+        f0_out[f] = (best_lag > 0u) ? (fs / as<f64>(best_lag)) : 0.0;
     }
     return Error::ok();
 }
@@ -655,6 +706,23 @@ Error pitch_srh(ArrayRef<f64> x, f64 fs, f64 min_f, f64 max_f, const FrameSpec& 
     return Error::ok();
 }
 
+Error pitch_dispatch_channel(ArrayRef<f64> x, f64 sample_rate, const PitchOptions& opts,
+                             const FrameSpec& sp, MutArrayRef<f64> f0_out, Allocator* alloc) {
+    switch (opts.method) {
+    case PitchMethod::Ncf:
+        return pitch_ncf(x, sample_rate, opts.min_freq, opts.max_freq, sp, f0_out, alloc);
+    case PitchMethod::Cep:
+        return pitch_cep(x, sample_rate, opts.min_freq, opts.max_freq, sp, f0_out, alloc);
+    case PitchMethod::Pef:
+        return pitch_pef(x, sample_rate, opts.min_freq, opts.max_freq, sp, f0_out, alloc);
+    case PitchMethod::Lhs:
+        return pitch_lhs(x, sample_rate, opts.min_freq, opts.max_freq, sp, f0_out, alloc);
+    case PitchMethod::Srh:
+        return pitch_srh(x, sample_rate, opts.min_freq, opts.max_freq, sp, f0_out, alloc);
+    }
+    return ErrorCode::InvalidArgument;
+}
+
 } // namespace
 
 Error pitch(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> f0_out, Allocator* alloc) {
@@ -665,7 +733,6 @@ Error pitch(ArrayRef<f64> x, f64 sample_rate, const PitchOptions& opts, MutArray
             Allocator* alloc) {
     const f64 min_freq = opts.min_freq;
     const f64 max_freq = opts.max_freq;
-    const PitchMethod method = opts.method;
     if (!(sample_rate > 0.0) || !keel::is_finite(sample_rate) || !(min_freq > 0.0) ||
         !(max_freq > min_freq) || !keel::is_finite(min_freq) || !keel::is_finite(max_freq)) {
         return ErrorCode::InvalidArgument;
@@ -678,48 +745,26 @@ Error pitch(ArrayRef<f64> x, f64 sample_rate, const PitchOptions& opts, MutArray
         return ErrorCode::InvalidArgument;
     }
 
-    switch (method) {
-    case PitchMethod::Ncf:
-        return pitch_ncf(x, sample_rate, min_freq, max_freq, sp, f0_out, alloc);
-    case PitchMethod::Cep:
-        return pitch_cep(x, sample_rate, min_freq, max_freq, sp, f0_out, alloc);
-    case PitchMethod::Pef:
-        return pitch_pef(x, sample_rate, min_freq, max_freq, sp, f0_out, alloc);
-    case PitchMethod::Lhs:
-        return pitch_lhs(x, sample_rate, min_freq, max_freq, sp, f0_out, alloc);
-    case PitchMethod::Srh:
-        return pitch_srh(x, sample_rate, min_freq, max_freq, sp, f0_out, alloc);
-    }
-    return ErrorCode::InvalidArgument;
+    return pitch_dispatch_channel(x, sample_rate, opts, sp, f0_out, alloc);
 }
 
-Error harmonic_ratio(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> hr_out, Allocator* alloc) {
-    if (!(sample_rate > 0.0) || !keel::is_finite(sample_rate)) {
-        return ErrorCode::InvalidArgument;
-    }
-    const FrameSpec sp = make_frame_spec(x.size(), sample_rate, 0.03, 0.02);
-    if (sp.num_frames == 0 || sp.win_len == 0) {
-        return Error::ok();
-    }
-    if (hr_out.size() < sp.num_frames) {
-        return ErrorCode::InvalidArgument;
-    }
+namespace {
 
-    const usize max_lag = sp.win_len - 1;
-    const usize m_lag = (max_lag + 1 >= 2) ? (max_lag + 1) : 2;
+Error harmonic_ratio_channel(ArrayRef<f64> x, const FrameSpec& sp, ArrayRef<f64> win,
+                             MutArrayRef<f64> hr_out, Allocator* alloc) {
+    const usize max_lag = sp.win_len - 1u;
+    const usize m_lag = (max_lag + 1u >= 2u) ? (max_lag + 1u) : 2u;
     const f64 sqrt_eps = keel::sqrt(Limits<f64>::kEpsilon);
 
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> win(sp.win_len, scratch.allocator());
-    hamming_periodic(win.as_mut_ref());
     Array<f64> frame(sp.win_len, scratch.allocator());
     Array<f64> r_buf(m_lag, scratch.allocator());
     Array<f64> p_buf(m_lag, scratch.allocator());
     Array<f64> gamma(m_lag, scratch.allocator());
 
-    for (usize f = 0; f < sp.num_frames; ++f) {
+    for (usize f = 0u; f < sp.num_frames; ++f) {
         const usize start = f * sp.hop;
-        for (usize i = 0; i < sp.win_len; ++i) {
+        for (usize i = 0u; i < sp.win_len; ++i) {
             frame[i] = x[start + i] * win[i];
         }
         const f64 max_x = frame_max_abs(frame.data(), sp.win_len);
@@ -730,7 +775,7 @@ Error harmonic_ratio(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> hr_out, 
         const bool rescale = keel::is_finite(max_x) && max_x > 1e150;
         const f64 inv_x = rescale ? (1.0 / max_x) : 1.0;
         if (rescale) {
-            for (usize i = 0; i < sp.win_len; ++i) {
+            for (usize i = 0u; i < sp.win_len; ++i) {
                 frame[i] *= inv_x;
             }
         }
@@ -739,7 +784,7 @@ Error harmonic_ratio(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> hr_out, 
 
         const f64 sqrt_total = keel::sqrt(keel::max(0.0, r_buf[0]));
         const f64 eps_term = rescale ? 0.0 : sqrt_eps;
-        for (usize k = 0; k < m_lag; ++k) {
+        for (usize k = 0u; k < m_lag; ++k) {
             const f64 denom = sqrt_total * keel::sqrt(keel::max(0.0, p_buf[k])) + eps_term;
             gamma[k] = (denom > 0.0) ? (r_buf[k] / denom) : 0.0;
         }
@@ -747,18 +792,18 @@ Error harmonic_ratio(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> hr_out, 
         usize low_edge = max_lag;
         const f64 r0 = r_buf[0];
         const i8 prev_sign = (r0 > 0.0) ? as<i8>(1) : (r0 < 0.0 ? as<i8>(-1) : as<i8>(0));
-        for (usize k = 1; k < m_lag; ++k) {
+        for (usize k = 1u; k < m_lag; ++k) {
             const i8 s =
                 (r_buf[k] > 0.0) ? as<i8>(1) : (r_buf[k] < 0.0 ? as<i8>(-1) : as<i8>(0));
             if (s != prev_sign) {
-                low_edge = k + 1;
+                low_edge = k + 1u;
                 break;
             }
         }
-        if (low_edge < 1) {
-            low_edge = 1;
+        if (low_edge < 1u) {
+            low_edge = 1u;
         }
-        for (usize k = 0; k < low_edge && k < m_lag; ++k) {
+        for (usize k = 0u; k < low_edge && k < m_lag; ++k) {
             gamma[k] = 0.0;
         }
 
@@ -772,10 +817,10 @@ Error harmonic_ratio(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> hr_out, 
         }
 
         f64 refined = peak_val;
-        if (peak_idx > 0 && peak_idx + 1 < m_lag) {
-            const f64 a = gamma[peak_idx - 1];
+        if (peak_idx > 0u && peak_idx + 1u < m_lag) {
+            const f64 a = gamma[peak_idx - 1u];
             const f64 b = gamma[peak_idx];
-            const f64 c = gamma[peak_idx + 1];
+            const f64 c = gamma[peak_idx + 1u];
             const f64 denom_s = 2.0 * (2.0 * b - c - a);
             if (denom_s > 1e-12) {
                 const f64 s = (c - a) / denom_s;
@@ -787,6 +832,98 @@ Error harmonic_ratio(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> hr_out, 
         hr_out[f] = refined;
     }
     return Error::ok();
+}
+
+} // namespace
+
+Error pitch_batch(MatRef<f64> x, f64 sample_rate, const PitchOptions& opts, MutMatRef<f64> f0_out,
+                  MutArrayRef<f64> loc_out, Allocator* alloc) {
+    if (!(opts.min_freq > 0.0) || !(opts.max_freq > opts.min_freq) ||
+        !keel::is_finite(opts.min_freq) || !keel::is_finite(opts.max_freq) ||
+        opts.median_filter_length == 0u || (opts.median_filter_length & 1u) == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    FrameSpec sp{};
+    KEEL_TRY(make_custom_frame_spec(x.rows(), sample_rate, opts.window_length,
+                                    opts.overlap_length, 0.052, 0.042, sp));
+    if (!loc_out.empty() && loc_out.size() < sp.num_frames) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize f = 0u; f < sp.num_frames && !loc_out.empty(); ++f) {
+        loc_out[f] = as<f64>(sp.win_len + f * sp.hop);
+    }
+    const usize num_chan = x.cols();
+    if (sp.num_frames == 0u || num_chan == 0u) {
+        return Error::ok();
+    }
+    if (f0_out.rows() != sp.num_frames || f0_out.cols() != num_chan) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> raw_col(opts.median_filter_length > 1u ? sp.num_frames : 0u, 0.0,
+                       scratch.allocator());
+    const usize n_rows = x.rows();
+    for (usize ch = 0u; ch < num_chan; ++ch) {
+        const ArrayRef<f64> x_col(x.data() + ch * n_rows, n_rows);
+        if (opts.median_filter_length > 1u) {
+            KEEL_TRY(pitch_dispatch_channel(x_col, sample_rate, opts, sp, raw_col.as_mut_ref(),
+                                            scratch.allocator()));
+            median_filter_truncate_col(raw_col.data(), f0_out.data() + ch * sp.num_frames,
+                                       sp.num_frames, opts.median_filter_length,
+                                       scratch.allocator());
+        } else {
+            KEEL_TRY(pitch_dispatch_channel(
+                x_col, sample_rate, opts, sp,
+                MutArrayRef<f64>(f0_out.data() + ch * sp.num_frames, sp.num_frames),
+                scratch.allocator()));
+        }
+    }
+    return Error::ok();
+}
+
+Error harmonic_ratio_batch(MatRef<f64> x, f64 sample_rate, ArrayRef<f64> window, usize overlap,
+                           MutMatRef<f64> hr_out, Allocator* alloc) {
+    FrameSpec sp{};
+    KEEL_TRY(make_custom_frame_spec(x.rows(), sample_rate, window.size(), overlap, 0.03, 0.02, sp));
+    const usize num_chan = x.cols();
+    if (sp.num_frames == 0u || num_chan == 0u) {
+        return Error::ok();
+    }
+    if (hr_out.rows() != sp.num_frames || hr_out.cols() != num_chan) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> def_win(window.empty() ? sp.win_len : 0u, 0.0, scratch.allocator());
+    if (window.empty()) {
+        hamming_periodic(def_win.as_mut_ref());
+    }
+    const ArrayRef<f64> win_ref = window.empty() ? def_win.as_ref() : window;
+    const usize n_rows = x.rows();
+    for (usize ch = 0u; ch < num_chan; ++ch) {
+        KEEL_TRY(harmonic_ratio_channel(
+            ArrayRef<f64>(x.data() + ch * n_rows, n_rows), sp, win_ref,
+            MutArrayRef<f64>(hr_out.data() + ch * sp.num_frames, sp.num_frames),
+            scratch.allocator()));
+    }
+    return Error::ok();
+}
+
+Error harmonic_ratio(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> hr_out, Allocator* alloc) {
+    if (!(sample_rate > 0.0) || !keel::is_finite(sample_rate)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const FrameSpec sp = make_frame_spec(x.size(), sample_rate, 0.03, 0.02);
+    if (sp.num_frames == 0 || sp.win_len == 0) {
+        return Error::ok();
+    }
+    if (hr_out.size() < sp.num_frames) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> win(sp.win_len, scratch.allocator());
+    hamming_periodic(win.as_mut_ref());
+    return harmonic_ratio_channel(x, sp, win.as_ref(), hr_out, scratch.allocator());
 }
 
 Error pitch(ArrayRef<f32> x, f32 sample_rate, MutArrayRef<f32> f0_out, Allocator* alloc) {

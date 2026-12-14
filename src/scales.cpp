@@ -154,6 +154,46 @@ f64 mel_to_hz(f64 mel) noexcept {
     return 700.0 * keel::expm1(mel * (kLn10 / 2595.0));
 }
 
+namespace {
+
+[[nodiscard]] f64 hz_to_mel_slaney(f64 hz) noexcept {
+    if (keel::is_nan(hz)) {
+        return kNaN;
+    }
+    constexpr f64 kFsp = 200.0 / 3.0;
+    constexpr f64 kMinLogHz = 1000.0;
+    constexpr f64 kMinLogMel = 15.0;
+    if (hz < kMinLogHz) {
+        return hz / kFsp;
+    }
+    const f64 logstep = keel::log(6.4) / 27.0;
+    return kMinLogMel + keel::log(hz / kMinLogHz) / logstep;
+}
+
+[[nodiscard]] f64 mel_to_hz_slaney(f64 mel) noexcept {
+    if (keel::is_nan(mel)) {
+        return kNaN;
+    }
+    constexpr f64 kFsp = 200.0 / 3.0;
+    constexpr f64 kMinLogHz = 1000.0;
+    constexpr f64 kMinLogMel = 15.0;
+    if (mel < kMinLogMel) {
+        return mel * kFsp;
+    }
+    const f64 logstep = keel::log(6.4) / 27.0;
+    return kMinLogHz * keel::exp((mel - kMinLogMel) * logstep);
+}
+
+} // namespace
+
+f64 hz_to_mel(f64 hz, MelStyle style) noexcept {
+    return (style == MelStyle::Slaney) ? hz_to_mel_slaney(hz) : hz_to_mel(hz);
+}
+
+f64 mel_to_hz(f64 mel, MelStyle style) noexcept {
+    return (style == MelStyle::Slaney) ? mel_to_hz_slaney(mel) : mel_to_hz(mel);
+}
+
 f64 hz_to_bark(f64 hz) noexcept {
     if (keel::is_nan(hz)) {
         return kNaN;
@@ -225,6 +265,20 @@ Error hz_to_mel(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept {
 
 Error mel_to_hz(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept {
     return apply_unary(in, out, [](f64 v) noexcept { return mel_to_hz(v); });
+}
+
+Error hz_to_mel(ArrayRef<f64> in, MelStyle style, MutArrayRef<f64> out) noexcept {
+    if (style == MelStyle::Slaney) {
+        return apply_unary(in, out, [](f64 v) noexcept { return hz_to_mel_slaney(v); });
+    }
+    return hz_to_mel(in, out);
+}
+
+Error mel_to_hz(ArrayRef<f64> in, MelStyle style, MutArrayRef<f64> out) noexcept {
+    if (style == MelStyle::Slaney) {
+        return apply_unary(in, out, [](f64 v) noexcept { return mel_to_hz_slaney(v); });
+    }
+    return mel_to_hz(in, out);
 }
 
 Error hz_to_bark(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept {
@@ -325,6 +379,12 @@ Error apply_unary_f32(ArrayRef<f32> in, MutArrayRef<f32> out, Fn fn) noexcept {
 
 f32 hz_to_mel(f32 hz) noexcept { return as<f32>(hz_to_mel(as<f64>(hz))); }
 f32 mel_to_hz(f32 mel) noexcept { return as<f32>(mel_to_hz(as<f64>(mel))); }
+f32 hz_to_mel(f32 hz, MelStyle style) noexcept {
+    return as<f32>(hz_to_mel(as<f64>(hz), style));
+}
+f32 mel_to_hz(f32 mel, MelStyle style) noexcept {
+    return as<f32>(mel_to_hz(as<f64>(mel), style));
+}
 f32 hz_to_bark(f32 hz) noexcept { return as<f32>(hz_to_bark(as<f64>(hz))); }
 f32 bark_to_hz(f32 bark) noexcept { return as<f32>(bark_to_hz(as<f64>(bark))); }
 f32 hz_to_erb(f32 hz) noexcept { return as<f32>(hz_to_erb(as<f64>(hz))); }
@@ -345,6 +405,45 @@ Error hz_to_mel(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept {
 }
 Error mel_to_hz(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept {
     return apply_unary_f32(in, out, [](f32 v) noexcept { return mel_to_hz(v); });
+}
+Error hz_to_mel(ArrayRef<f32> in, MelStyle style, MutArrayRef<f32> out) noexcept {
+    if (style == MelStyle::Slaney) {
+        return apply_unary_f32(in, out, [](f32 v) noexcept {
+            return as<f32>(hz_to_mel_slaney(as<f64>(v)));
+        });
+    }
+    return hz_to_mel(in, out);
+}
+Error mel_to_hz(ArrayRef<f32> in, MelStyle style, MutArrayRef<f32> out) noexcept {
+    if (style == MelStyle::Slaney) {
+        return apply_unary_f32(in, out, [](f32 v) noexcept {
+            return as<f32>(mel_to_hz_slaney(as<f64>(v)));
+        });
+    }
+    return mel_to_hz(in, out);
+}
+
+Error quantize_midi_control_values(ArrayRef<f64> in, bool rawmidi,
+                                   MutArrayRef<f64> out) noexcept {
+    const usize n = in.size();
+    if (out.size() < n) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0; i < n; ++i) {
+        const f64 v = in[i];
+        if (keel::is_nan(v)) {
+            out[i] = 0.0;
+            continue;
+        }
+        if (rawmidi) {
+            const f64 c = (v < 0.0) ? 0.0 : ((v > 127.0) ? 127.0 : v);
+            out[i] = keel::round(c);
+        } else {
+            const f64 c = (v < 0.0) ? 0.0 : ((v > 1.0) ? 1.0 : v);
+            out[i] = keel::round(c * 126.0) / 126.0;
+        }
+    }
+    return Error::ok();
 }
 Error hz_to_bark(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept {
     return apply_unary_f32(in, out, [](f32 v) noexcept { return hz_to_bark(v); });

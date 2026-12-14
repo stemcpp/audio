@@ -44,10 +44,19 @@ using NonDeduced = typename NonDeducedImpl<T>::Type;
 // Perceptual Frequency & Loudness Scales (f64 & f32)
 // ============================================================================
 
+enum class MelStyle : u8 {
+    Oshaughnessy = 0,
+    Slaney,
+};
+
 [[nodiscard]] f64 hz_to_mel(f64 hz) noexcept;
 [[nodiscard]] f64 mel_to_hz(f64 mel) noexcept;
 [[nodiscard]] f32 hz_to_mel(f32 hz) noexcept;
 [[nodiscard]] f32 mel_to_hz(f32 mel) noexcept;
+[[nodiscard]] f64 hz_to_mel(f64 hz, MelStyle style) noexcept;
+[[nodiscard]] f64 mel_to_hz(f64 mel, MelStyle style) noexcept;
+[[nodiscard]] f32 hz_to_mel(f32 hz, MelStyle style) noexcept;
+[[nodiscard]] f32 mel_to_hz(f32 mel, MelStyle style) noexcept;
 
 [[nodiscard]] f64 hz_to_bark(f64 hz) noexcept;
 [[nodiscard]] f64 bark_to_hz(f64 bark) noexcept;
@@ -72,6 +81,8 @@ using NonDeduced = typename NonDeducedImpl<T>::Type;
 // Batch conversions (`out.size() >= in.size()`, safe on overlapping slices).
 [[nodiscard]] Error hz_to_mel(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error mel_to_hz(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error hz_to_mel(ArrayRef<f64> in, MelStyle style, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error mel_to_hz(ArrayRef<f64> in, MelStyle style, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error hz_to_bark(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error bark_to_hz(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error hz_to_erb(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept;
@@ -79,6 +90,10 @@ using NonDeduced = typename NonDeducedImpl<T>::Type;
 
 [[nodiscard]] Error hz_to_mel(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept;
 [[nodiscard]] Error mel_to_hz(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error hz_to_mel(ArrayRef<f32> in, MelStyle style, MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error mel_to_hz(ArrayRef<f32> in, MelStyle style, MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error quantize_midi_control_values(ArrayRef<f64> in, bool rawmidi,
+                                               MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error hz_to_bark(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept;
 [[nodiscard]] Error bark_to_hz(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept;
 [[nodiscard]] Error hz_to_erb(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept;
@@ -303,6 +318,42 @@ void hamming_periodic(MutArrayRef<f32> out) noexcept;
                                     MutMatRef<f64> s_out, MutArrayRef<f64> f_out,
                                     MutArrayRef<f64> t_out, Allocator* alloc = nullptr);
 
+enum class MelSpectrumType : u8 {
+    Power = 0,
+    Magnitude,
+};
+
+enum class FilterBankNorm : u8 {
+    Bandwidth = 0,
+    Area,
+    None,
+};
+
+enum class FilterBankDomain : u8 {
+    Linear = 0,
+    Warped,
+};
+
+struct MelSpectrogramOptions {
+    ArrayRef<f64> window = {};
+    usize overlap = Limits<usize>::kMax;
+    usize fft_len = 0;
+    usize num_bands = 32;
+    MelStyle mel_style = MelStyle::Oshaughnessy;
+    MelSpectrumType spectrum_type = MelSpectrumType::Power;
+    FilterBankNorm fb_norm = FilterBankNorm::Bandwidth;
+    FilterBankDomain fb_domain = FilterBankDomain::Linear;
+    f64 freq_lo = 0.0;
+    f64 freq_hi = -1.0;
+    bool apply_log = false;
+    bool window_norm = true;
+};
+
+[[nodiscard]] Error mel_spectrogram_batch(MatRef<f64> x, f64 sample_rate,
+                                          const MelSpectrogramOptions& opts,
+                                          keel::MutVolRef<f64> s_out, MutArrayRef<f64> f_out,
+                                          MutArrayRef<f64> t_out, Allocator* alloc = nullptr);
+
 struct AudioDescriptorStftResult {
     Array<f64> x; // num_bins x (num_frames * num_channels) column-major
     Array<f64> f; // num_bins
@@ -464,6 +515,41 @@ enum class CepstralRectification : u8 {
                          MutMatRef<f32> delta = {}, MutMatRef<f32> delta_delta = {},
                          Allocator* alloc = nullptr);
 
+enum class LogEnergyMode : u8 {
+    Append = 0,
+    Replace,
+    Ignore,
+};
+
+enum class GtccFilterDomain : u8 {
+    Frequency = 0,
+    Time,
+};
+
+struct CepstralPipeOptions {
+    ArrayRef<f64> window = {};
+    usize overlap = Limits<usize>::kMax;
+    usize fft_len = 0;
+    usize num_coeffs = 13;
+    LogEnergyMode log_energy = LogEnergyMode::Append;
+    CepstralRectification rectification = CepstralRectification::Log;
+    usize delta_window_length = 9;
+    f64 freq_lo = 50.0;
+    f64 freq_hi = -1.0;
+    GtccFilterDomain filter_domain = GtccFilterDomain::Frequency;
+};
+
+[[nodiscard]] Error mfcc_batch(MatRef<f64> x, f64 sample_rate, const CepstralPipeOptions& opts,
+                               keel::MutVolRef<f64> coeffs_out,
+                               keel::MutVolRef<f64> delta_out = {},
+                               keel::MutVolRef<f64> delta_delta_out = {},
+                               MutArrayRef<f64> loc_out = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Error gtcc_batch(MatRef<f64> x, f64 sample_rate, const CepstralPipeOptions& opts,
+                               keel::MutVolRef<f64> coeffs_out,
+                               keel::MutVolRef<f64> delta_out = {},
+                               keel::MutVolRef<f64> delta_delta_out = {},
+                               MutArrayRef<f64> loc_out = {}, Allocator* alloc = nullptr);
+
 // ============================================================================
 // Pitch & Harmonic Ratio Estimation (f64 & f32)
 // ============================================================================
@@ -480,6 +566,9 @@ struct PitchOptions {
     f64 min_freq = 50.0;
     f64 max_freq = 400.0;
     PitchMethod method = PitchMethod::Ncf;
+    usize window_length = 0;
+    usize overlap_length = Limits<usize>::kMax;
+    usize median_filter_length = 1;
 };
 
 // Fundamental frequency f0 estimation (52 ms window, 42 ms overlap).
@@ -488,6 +577,9 @@ struct PitchOptions {
                           Allocator* alloc = nullptr);
 [[nodiscard]] Error pitch(ArrayRef<f64> x, f64 sample_rate, const PitchOptions& opts,
                           MutArrayRef<f64> f0_out, Allocator* alloc = nullptr);
+[[nodiscard]] Error pitch_batch(MatRef<f64> x, f64 sample_rate, const PitchOptions& opts,
+                                MutMatRef<f64> f0_out, MutArrayRef<f64> loc_out = {},
+                                Allocator* alloc = nullptr);
 [[nodiscard]] Error pitch(ArrayRef<f32> x, f32 sample_rate, MutArrayRef<f32> f0_out,
                           Allocator* alloc = nullptr);
 [[nodiscard]] Error pitch(ArrayRef<f32> x, f32 sample_rate, const PitchOptions& opts,
@@ -497,6 +589,9 @@ struct PitchOptions {
 // Requires `hr_out.size() >= audio_frame_count(x.size(), sample_rate, 0.03, 0.02)`.
 [[nodiscard]] Error harmonic_ratio(ArrayRef<f64> x, f64 sample_rate, MutArrayRef<f64> hr_out,
                                    Allocator* alloc = nullptr);
+[[nodiscard]] Error harmonic_ratio_batch(MatRef<f64> x, f64 sample_rate, ArrayRef<f64> window,
+                                         usize overlap, MutMatRef<f64> hr_out,
+                                         Allocator* alloc = nullptr);
 [[nodiscard]] Error harmonic_ratio(ArrayRef<f32> x, f32 sample_rate, MutArrayRef<f32> hr_out,
                                    Allocator* alloc = nullptr);
 

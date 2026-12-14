@@ -149,6 +149,166 @@ Error compute_deltas(MatRef<f64> coeffs, MutMatRef<f64> delta, MutMatRef<f64> de
     return Error::ok();
 }
 
+struct GammatoneStageCoeffs {
+    f64 a0 = 0.0;
+    f64 a11 = 0.0;
+    f64 a12 = 0.0;
+    f64 a13 = 0.0;
+    f64 a14 = 0.0;
+    f64 b1 = 0.0;
+    f64 b2 = 0.0;
+    f64 gain = 0.0;
+};
+
+GammatoneStageCoeffs compute_gammatone_stage_coeffs(f64 cf, f64 sample_rate) noexcept {
+    GammatoneStageCoeffs c{};
+    const f64 t = 1.0 / sample_rate;
+    constexpr f64 kEarQ = 9.26449;
+    constexpr f64 kMinBw = 24.7;
+    const f64 two_pow_1p5 = keel::pow(2.0, 1.5);
+    const f64 s32a = keel::sqrt(3.0 + two_pow_1p5);
+    const f64 s32b = keel::sqrt(3.0 - two_pow_1p5);
+
+    const f64 erb = cf / kEarQ + kMinBw;
+    const f64 b_rad = 1.019 * kTau * erb;
+    const f64 cos_arg = kTau * cf * t;
+    const f64 cos_t = keel::cos(cos_arg);
+    const f64 sin_t = keel::sin(cos_arg);
+    const f64 exp_mbt = keel::exp(-b_rad * t);
+    const f64 exp_m2bt = keel::exp(-2.0 * b_rad * t);
+
+    c.a0 = t;
+    c.a11 = -(2.0 * t * cos_t * exp_mbt + 2.0 * s32a * t * sin_t * exp_mbt) * 0.5;
+    c.a12 = -(2.0 * t * cos_t * exp_mbt - 2.0 * s32a * t * sin_t * exp_mbt) * 0.5;
+    c.a13 = -(2.0 * t * cos_t * exp_mbt + 2.0 * s32b * t * sin_t * exp_mbt) * 0.5;
+    c.a14 = -(2.0 * t * cos_t * exp_mbt - 2.0 * s32b * t * sin_t * exp_mbt) * 0.5;
+    c.b1 = -2.0 * cos_t * exp_mbt;
+    c.b2 = exp_m2bt;
+
+    const c64 exp4j = keel::exp(c64(0.0, 2.0 * cos_arg));
+    const c64 exp_2j = keel::exp(c64(0.0, cos_arg)) * exp_mbt;
+    const c64 term1 = -2.0 * exp4j * t + 2.0 * exp_2j * t * (cos_t - s32b * sin_t);
+    const c64 term2 = -2.0 * exp4j * t + 2.0 * exp_2j * t * (cos_t + s32b * sin_t);
+    const c64 term3 = -2.0 * exp4j * t + 2.0 * exp_2j * t * (cos_t - s32a * sin_t);
+    const c64 term4 = -2.0 * exp4j * t + 2.0 * exp_2j * t * (cos_t + s32a * sin_t);
+    const c64 denom_simple =
+        -2.0 * exp_m2bt - 2.0 * exp4j + 2.0 * (c64(1.0, 0.0) + exp4j) * exp_mbt;
+    const c64 denom2 = denom_simple * denom_simple;
+    const c64 denom4 = denom2 * denom2;
+    c.gain = keel::abs((term1 * term2 * term3 * term4) / denom4);
+    return c;
+}
+
+void filter_biquad_1num_df2t(const f64* in, f64* out, usize n, f64 b0, f64 b1,
+                             f64 a1, f64 a2) noexcept {
+    f64 s1 = 0.0;
+    f64 s2 = 0.0;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 u = in[i];
+        const f64 y = b0 * u + s1;
+        s1 = b1 * u - a1 * y + s2;
+        s2 = -a2 * y;
+        out[i] = y;
+    }
+}
+
+struct ResolvedCepstralGeom {
+    usize win_len = 0;
+    usize overlap = 0;
+    usize hop = 1;
+    usize fft_len = 0;
+    usize num_frames = 0;
+    usize num_cols = 0;
+    bool use_default_win = true;
+};
+
+Error resolve_cepstral_geom(usize num_samples, f64 sample_rate, const CepstralPipeOptions& opts,
+                            ResolvedCepstralGeom& g) noexcept {
+    if (!(sample_rate > 0.0) || !keel::is_finite(sample_rate) || opts.num_coeffs <= 1u ||
+        opts.num_coeffs == Limits<usize>::kMax || opts.delta_window_length < 3u ||
+        (opts.delta_window_length & 1u) == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    g.use_default_win = opts.window.empty();
+    g.win_len = g.use_default_win ? as<usize>(keel::round(sample_rate * 0.03))
+                                  : opts.window.size();
+    if (g.win_len == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (opts.overlap == Limits<usize>::kMax) {
+        g.overlap = g.use_default_win ? as<usize>(keel::round(sample_rate * 0.02))
+                                      : as<usize>(keel::round(as<f64>(g.win_len) * 0.5));
+        if (g.overlap >= g.win_len) {
+            g.overlap = g.win_len - 1u;
+        }
+    } else {
+        g.overlap = opts.overlap;
+        if (g.overlap >= g.win_len) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    g.fft_len = (opts.fft_len == 0u) ? g.win_len : opts.fft_len;
+    if (g.fft_len < g.win_len || g.fft_len < 2u) {
+        return ErrorCode::InvalidArgument;
+    }
+    g.hop = g.win_len - g.overlap;
+    g.num_frames = (num_samples >= g.win_len) ? ((num_samples - g.win_len) / g.hop + 1u) : 0u;
+    g.num_cols = (opts.log_energy == LogEnergyMode::Append) ? (opts.num_coeffs + 1u) : opts.num_coeffs;
+    return Error::ok();
+}
+
+Error assemble_cepstral_and_deltas(usize num_frames, usize num_coeffs, usize num_cols,
+                                   const CepstralPipeOptions& opts, const f64* cep_ch,
+                                   const f64* log_e, f64* coeffs_ch, f64* delta_ch,
+                                   f64* dd_ch, Allocator* scratch_alloc) {
+    if (opts.log_energy == LogEnergyMode::Append) {
+        for (usize f = 0u; f < num_frames; ++f) {
+            coeffs_ch[f] = log_e[f];
+        }
+        for (usize n = 0u; n < num_coeffs; ++n) {
+            for (usize f = 0u; f < num_frames; ++f) {
+                coeffs_ch[f + (n + 1u) * num_frames] = cep_ch[f + n * num_frames];
+            }
+        }
+    } else if (opts.log_energy == LogEnergyMode::Replace) {
+        for (usize f = 0u; f < num_frames; ++f) {
+            coeffs_ch[f] = log_e[f];
+        }
+        for (usize n = 1u; n < num_coeffs; ++n) {
+            for (usize f = 0u; f < num_frames; ++f) {
+                coeffs_ch[f + n * num_frames] = cep_ch[f + n * num_frames];
+            }
+        }
+    } else {
+        for (usize n = 0u; n < num_coeffs; ++n) {
+            for (usize f = 0u; f < num_frames; ++f) {
+                coeffs_ch[f + n * num_frames] = cep_ch[f + n * num_frames];
+            }
+        }
+    }
+
+    const bool want_d = (delta_ch != nullptr);
+    const bool want_dd = (dd_ch != nullptr);
+    if (!want_d && !want_dd) {
+        return Error::ok();
+    }
+    Array<f64> temp_d(want_d ? 0u : (num_frames * num_cols), scratch_alloc);
+    f64* d_ptr = want_d ? delta_ch : temp_d.data();
+    const MatRef<f64> c_mat(ArrayRef<f64>(coeffs_ch, num_frames * num_cols), num_frames, num_cols);
+    KEEL_TRY(audio_delta_batch(
+        c_mat, opts.delta_window_length, {},
+        MutMatRef<f64>(MutArrayRef<f64>(d_ptr, num_frames * num_cols), num_frames, num_cols),
+        {}, scratch_alloc));
+    if (want_dd) {
+        const MatRef<f64> d_mat(ArrayRef<f64>(d_ptr, num_frames * num_cols), num_frames, num_cols);
+        KEEL_TRY(audio_delta_batch(
+            d_mat, opts.delta_window_length, {},
+            MutMatRef<f64>(MutArrayRef<f64>(dd_ch, num_frames * num_cols), num_frames, num_cols),
+            {}, scratch_alloc));
+    }
+    return Error::ok();
+}
+
 } // namespace
 
 usize audio_frame_count(usize num_samples, f64 sample_rate, f64 win_sec,
@@ -247,55 +407,21 @@ Error gammatone_filterbank(f64 sample_rate, ArrayRef<f64> center_freqs_hz, usize
     }
 
     f64* fb_ptr = fb.data();
-    const f64 t = 1.0 / sample_rate;
-    constexpr f64 kEarQ = 9.26449;
-    constexpr f64 kMinBw = 24.7;
-    const f64 two_pow_1p5 = keel::pow(2.0, 1.5);
-    const f64 s32a = keel::sqrt(3.0 + two_pow_1p5);
-    const f64 s32b = keel::sqrt(3.0 - two_pow_1p5);
     const c64 j(0.0, 1.0);
 
     for (usize i = 0; i < num_bands; ++i) {
         const f64 cf = center_freqs_hz[i];
-        const f64 erb = cf / kEarQ + kMinBw;
-        const f64 b_rad = 1.019 * kTau * erb;
+        const GammatoneStageCoeffs gc = compute_gammatone_stage_coeffs(cf, sample_rate);
 
-        const f64 cos_arg = kTau * cf * t;
-        const f64 cos_t = keel::cos(cos_arg);
-        const f64 sin_t = keel::sin(cos_arg);
-        const f64 exp_mbt = keel::exp(-b_rad * t);
-        const f64 exp_m2bt = keel::exp(-2.0 * b_rad * t);
-
-        const f64 a0 = t;
-        const f64 a11 = -(2.0 * t * cos_t * exp_mbt + 2.0 * s32a * t * sin_t * exp_mbt) * 0.5;
-        const f64 a12 = -(2.0 * t * cos_t * exp_mbt - 2.0 * s32a * t * sin_t * exp_mbt) * 0.5;
-        const f64 a13 = -(2.0 * t * cos_t * exp_mbt + 2.0 * s32b * t * sin_t * exp_mbt) * 0.5;
-        const f64 a14 = -(2.0 * t * cos_t * exp_mbt - 2.0 * s32b * t * sin_t * exp_mbt) * 0.5;
-        const f64 b0 = 1.0;
-        const f64 b1 = -2.0 * cos_t * exp_mbt;
-        const f64 b2 = exp_m2bt;
-
-        const c64 exp4j = keel::exp(c64(0.0, 2.0 * cos_arg));
-        const c64 exp_2j = keel::exp(c64(0.0, cos_arg)) * exp_mbt;
-        const c64 term1 = -2.0 * exp4j * t + 2.0 * exp_2j * t * (cos_t - s32b * sin_t);
-        const c64 term2 = -2.0 * exp4j * t + 2.0 * exp_2j * t * (cos_t + s32b * sin_t);
-        const c64 term3 = -2.0 * exp4j * t + 2.0 * exp_2j * t * (cos_t - s32a * sin_t);
-        const c64 term4 = -2.0 * exp4j * t + 2.0 * exp_2j * t * (cos_t + s32a * sin_t);
-        const c64 denom_simple =
-            -2.0 * exp_m2bt - 2.0 * exp4j + 2.0 * (c64(1.0, 0.0) + exp4j) * exp_mbt;
-        const c64 denom2 = denom_simple * denom_simple;
-        const c64 denom4 = denom2 * denom2;
-        const f64 gain = keel::abs((term1 * term2 * term3 * term4) / denom4);
-
-        if (!(gain > 0.0) || !keel::is_finite(gain)) {
+        if (!(gc.gain > 0.0) || !keel::is_finite(gc.gain)) {
             for (usize k = 0; k < h; ++k) {
                 fb_ptr[i + k * num_bands] = 0.0;
             }
             continue;
         }
 
-        const f64 b0_1 = a0 / gain;
-        const f64 b1_1 = a11 / gain;
+        const f64 b0_1 = gc.a0 / gc.gain;
+        const f64 b1_1 = gc.a11 / gc.gain;
 
         f64 scale = 1.0;
         if (bandwidth_normalize) {
@@ -308,13 +434,13 @@ Error gammatone_filterbank(f64 sample_rate, ArrayRef<f64> center_freqs_hz, usize
             const f64 w = -kTau * as<f64>(k) / nfft_f;
             const c64 zinv = keel::exp(j * w);
             const c64 zinv2 = zinv * zinv;
-            const c64 den = c64(b0, 0.0) + b1 * zinv + b2 * zinv2;
+            const c64 den = c64(1.0, 0.0) + gc.b1 * zinv + gc.b2 * zinv2;
             const c64 den2 = den * den;
             const c64 den4 = den2 * den2;
             const c64 num1 = c64(b0_1, 0.0) + b1_1 * zinv;
-            const c64 num2 = c64(a0, 0.0) + a12 * zinv;
-            const c64 num3 = c64(a0, 0.0) + a13 * zinv;
-            const c64 num4 = c64(a0, 0.0) + a14 * zinv;
+            const c64 num2 = c64(gc.a0, 0.0) + gc.a12 * zinv;
+            const c64 num3 = c64(gc.a0, 0.0) + gc.a13 * zinv;
+            const c64 num4 = c64(gc.a0, 0.0) + gc.a14 * zinv;
             const c64 h_tot = (num1 * num2 * num3 * num4) / den4;
             fb_ptr[i + k * num_bands] = keel::abs(h_tot) * scale;
         }
@@ -851,6 +977,277 @@ Error gtcc(ArrayRef<f32> x, f32 sample_rate, usize num_coeffs, MutMatRef<f32> co
         for (usize i = 0; i < total; ++i) {
             ddp[i] = as<f32>(dd64_buf[i]);
         }
+    }
+    return Error::ok();
+}
+
+Error mfcc_batch(MatRef<f64> x, f64 sample_rate, const CepstralPipeOptions& opts,
+                 MutVolRef<f64> coeffs_out, MutVolRef<f64> delta_out,
+                 MutVolRef<f64> delta_delta_out, MutArrayRef<f64> loc_out, Allocator* alloc) {
+    ResolvedCepstralGeom g{};
+    KEEL_TRY(resolve_cepstral_geom(x.rows(), sample_rate, opts, g));
+    const usize num_chan = x.cols();
+    if (!loc_out.empty() && loc_out.size() < g.num_frames) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize f = 0u; f < g.num_frames && !loc_out.empty(); ++f) {
+        loc_out[f] = as<f64>(g.win_len + f * g.hop);
+    }
+    if (g.num_frames == 0u || num_chan == 0u) {
+        return Error::ok();
+    }
+    if (coeffs_out.extent(0) != g.num_frames || coeffs_out.extent(1) != g.num_cols ||
+        coeffs_out.extent(2) != num_chan) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!delta_out.empty() &&
+        (delta_out.extent(0) != g.num_frames || delta_out.extent(1) != g.num_cols ||
+         delta_out.extent(2) != num_chan)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!delta_delta_out.empty() &&
+        (delta_delta_out.extent(0) != g.num_frames || delta_delta_out.extent(1) != g.num_cols ||
+         delta_delta_out.extent(2) != num_chan)) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    constexpr usize kNumEdges = 42u;
+    constexpr usize kNumBands = kNumEdges - 2u;
+    const usize h = g.fft_len / 2u + 1u;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+
+    Array<f64> win(g.win_len, scratch.allocator());
+    if (g.use_default_win) {
+        hamming_periodic(win.as_mut_ref());
+    } else {
+        for (usize i = 0u; i < g.win_len; ++i) {
+            win[i] = opts.window[i];
+        }
+    }
+
+    Array<f64> edges(kNumEdges, scratch.allocator());
+    KEEL_TRY(slaney_mel_band_edges(edges.as_mut_ref()));
+    Array<f64> fb(kNumBands * h, scratch.allocator());
+    KEEL_TRY(slaney_mel_filterbank(sample_rate, g.fft_len, edges.as_ref(),
+                                   MutMatRef<f64>(fb.as_mut_ref(), kNumBands, h)));
+    KEEL_TRY_ASSIGN(fft::FftPlan1D plan, fft::FftPlan1D::create(g.fft_len, scratch.allocator()));
+
+    Array<f64> frame(g.fft_len, 0.0, scratch.allocator());
+    Array<c64> half_spec(h, scratch.allocator());
+    Array<f64> mag(h, scratch.allocator());
+    Array<f64> mel_mag(kNumBands * g.num_frames, 0.0, scratch.allocator());
+    Array<f64> log_e(g.num_frames, scratch.allocator());
+    Array<f64> cep(g.num_frames * opts.num_coeffs, scratch.allocator());
+
+    const usize num_samples = x.rows();
+    const usize page_stride = g.num_frames * g.num_cols;
+    for (usize ch = 0u; ch < num_chan; ++ch) {
+        const f64* x_ch = x.data() + ch * num_samples;
+        for (usize f = 0u; f < g.num_frames; ++f) {
+            const usize start = f * g.hop;
+            log_e[f] = safe_log_frame_energy(x_ch + start, g.win_len);
+            for (usize i = 0u; i < g.win_len; ++i) {
+                frame[i] = x_ch[start + i] * win[i];
+            }
+            for (usize i = g.win_len; i < g.fft_len; ++i) {
+                frame[i] = 0.0;
+            }
+            KEEL_TRY(plan.exec_rfft(frame.as_ref(), half_spec.as_mut_ref()));
+            for (usize j = 0u; j < h; ++j) {
+                mag[j] = keel::abs(half_spec[j]);
+            }
+            f64* mel_col = mel_mag.data() + f * kNumBands;
+            for (usize b = 0u; b < kNumBands; ++b) {
+                mel_col[b] = 0.0;
+            }
+            for (usize j = 0u; j < h; ++j) {
+                const f64 mj = mag[j];
+                const f64* fb_col = fb.data() + j * kNumBands;
+                for (usize b = 0u; b < kNumBands; ++b) {
+                    mel_col[b] += fb_col[b] * mj;
+                }
+            }
+        }
+        KEEL_TRY(cepstral_coefficients(
+            MatRef<f64>(mel_mag.as_ref(), kNumBands, g.num_frames),
+            opts.num_coeffs, opts.rectification,
+            MutMatRef<f64>(cep.as_mut_ref(), g.num_frames, opts.num_coeffs),
+            scratch.allocator()));
+
+        f64* c_ch = coeffs_out.data() + ch * page_stride;
+        f64* d_ch = delta_out.empty() ? nullptr : (delta_out.data() + ch * page_stride);
+        f64* dd_ch = delta_delta_out.empty() ? nullptr : (delta_delta_out.data() + ch * page_stride);
+        KEEL_TRY(assemble_cepstral_and_deltas(
+            g.num_frames, opts.num_coeffs, g.num_cols, opts, cep.data(),
+            log_e.data(), c_ch, d_ch, dd_ch, scratch.allocator()));
+    }
+    return Error::ok();
+}
+
+Error gtcc_batch(MatRef<f64> x, f64 sample_rate, const CepstralPipeOptions& opts,
+                 MutVolRef<f64> coeffs_out, MutVolRef<f64> delta_out,
+                 MutVolRef<f64> delta_delta_out, MutArrayRef<f64> loc_out, Allocator* alloc) {
+    ResolvedCepstralGeom g{};
+    KEEL_TRY(resolve_cepstral_geom(x.rows(), sample_rate, opts, g));
+    const f64 f_low = opts.freq_lo;
+    const f64 f_high = (opts.freq_hi < 0.0) ? (sample_rate * 0.5) : opts.freq_hi;
+    if (!keel::is_finite(f_low) || !keel::is_finite(f_high) || !(f_low > 0.0) ||
+        !(f_low < f_high) || f_high > sample_rate * 0.5 + 1e-9) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 low_erb = hz_to_erb(f_low);
+    const f64 high_erb = hz_to_erb(f_high);
+    const f64 diff_erb = keel::ceil(high_erb - low_erb);
+    const usize num_bands = (diff_erb > 0.0) ? as<usize>(diff_erb) : 0u;
+    const usize num_chan = x.cols();
+
+    if (!loc_out.empty() && loc_out.size() < g.num_frames) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize f = 0u; f < g.num_frames && !loc_out.empty(); ++f) {
+        loc_out[f] = as<f64>(g.win_len + f * g.hop);
+    }
+    if (g.num_frames == 0u || num_chan == 0u || num_bands == 0u) {
+        return Error::ok();
+    }
+    if (coeffs_out.extent(0) != g.num_frames || coeffs_out.extent(1) != g.num_cols ||
+        coeffs_out.extent(2) != num_chan) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!delta_out.empty() &&
+        (delta_out.extent(0) != g.num_frames || delta_out.extent(1) != g.num_cols ||
+         delta_out.extent(2) != num_chan)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!delta_delta_out.empty() &&
+        (delta_delta_out.extent(0) != g.num_frames || delta_delta_out.extent(1) != g.num_cols ||
+         delta_delta_out.extent(2) != num_chan)) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> win(g.win_len, scratch.allocator());
+    if (g.use_default_win) {
+        hamming_periodic(win.as_mut_ref());
+    } else {
+        for (usize i = 0u; i < g.win_len; ++i) {
+            win[i] = opts.window[i];
+        }
+    }
+
+    Array<f64> fc(num_bands, scratch.allocator());
+    if (num_bands == 1u) {
+        fc[0] = erb_to_hz(low_erb);
+    } else {
+        const f64 step = (high_erb - low_erb) / as<f64>(num_bands - 1u);
+        for (usize i = 0u; i < num_bands; ++i) {
+            fc[i] = erb_to_hz(low_erb + step * as<f64>(i));
+        }
+    }
+
+    const usize h = g.fft_len / 2u + 1u;
+    const bool nyquist_single = ((g.fft_len & 1u) == 0u);
+    const usize num_samples = x.rows();
+    const usize page_stride = g.num_frames * g.num_cols;
+
+    Array<f64> bank(opts.filter_domain == GtccFilterDomain::Frequency ? (num_bands * h) : 0u,
+                    0.0, scratch.allocator());
+    if (opts.filter_domain == GtccFilterDomain::Frequency) {
+        KEEL_TRY(gammatone_filterbank(sample_rate, fc.as_ref(), g.fft_len, true,
+                                      MutMatRef<f64>(bank.as_mut_ref(), num_bands, h)));
+    }
+    KEEL_TRY_ASSIGN(fft::FftPlan1D plan, fft::FftPlan1D::create(g.fft_len, scratch.allocator()));
+
+    Array<f64> frame(g.fft_len, 0.0, scratch.allocator());
+    Array<c64> half_spec(h, scratch.allocator());
+    Array<f64> mag(h, scratch.allocator());
+    Array<f64> band_energy(num_bands * g.num_frames, 0.0, scratch.allocator());
+    Array<f64> log_e(g.num_frames, scratch.allocator());
+    Array<f64> cep(g.num_frames * opts.num_coeffs, scratch.allocator());
+    Array<f64> y_tmp1(opts.filter_domain == GtccFilterDomain::Time ? num_samples : 0u,
+                      0.0, scratch.allocator());
+    Array<f64> y_tmp2(opts.filter_domain == GtccFilterDomain::Time ? num_samples : 0u,
+                      0.0, scratch.allocator());
+
+    for (usize ch = 0u; ch < num_chan; ++ch) {
+        const f64* x_ch = x.data() + ch * num_samples;
+        for (usize f = 0u; f < g.num_frames; ++f) {
+            log_e[f] = safe_log_frame_energy(x_ch + f * g.hop, g.win_len);
+        }
+
+        if (opts.filter_domain == GtccFilterDomain::Frequency) {
+            for (usize f = 0u; f < g.num_frames; ++f) {
+                const usize start = f * g.hop;
+                for (usize i = 0u; i < g.win_len; ++i) {
+                    frame[i] = x_ch[start + i] * win[i];
+                }
+                for (usize i = g.win_len; i < g.fft_len; ++i) {
+                    frame[i] = 0.0;
+                }
+                KEEL_TRY(plan.exec_rfft(frame.as_ref(), half_spec.as_mut_ref()));
+                for (usize j = 0u; j < h; ++j) {
+                    mag[j] = keel::abs(half_spec[j]);
+                }
+                f64* bm_col = band_energy.data() + f * num_bands;
+                const f64 m0 = mag[0];
+                for (usize b = 0u; b < num_bands; ++b) {
+                    bm_col[b] = bank[b] * m0;
+                }
+                for (usize k = 1u; k + 1u < h; ++k) {
+                    const f64 mk = 2.0 * mag[k];
+                    const f64* bank_col = bank.data() + k * num_bands;
+                    for (usize b = 0u; b < num_bands; ++b) {
+                        bm_col[b] += bank_col[b] * mk;
+                    }
+                }
+                if (h > 1u) {
+                    const f64 m_last = nyquist_single ? mag[h - 1u] : (2.0 * mag[h - 1u]);
+                    const f64* bank_col = bank.data() + (h - 1u) * num_bands;
+                    for (usize b = 0u; b < num_bands; ++b) {
+                        bm_col[b] += bank_col[b] * m_last;
+                    }
+                }
+            }
+        } else {
+            for (usize b = 0u; b < num_bands; ++b) {
+                const GammatoneStageCoeffs gc = compute_gammatone_stage_coeffs(fc[b], sample_rate);
+                if (!(gc.gain > 0.0) || !keel::is_finite(gc.gain)) {
+                    for (usize f = 0u; f < g.num_frames; ++f) {
+                        band_energy[b + f * num_bands] = 0.0;
+                    }
+                    continue;
+                }
+                filter_biquad_1num_df2t(x_ch, y_tmp1.data(), num_samples,
+                                        gc.a0 / gc.gain, gc.a11 / gc.gain, gc.b1, gc.b2);
+                filter_biquad_1num_df2t(y_tmp1.data(), y_tmp2.data(), num_samples,
+                                        gc.a0, gc.a12, gc.b1, gc.b2);
+                filter_biquad_1num_df2t(y_tmp2.data(), y_tmp1.data(), num_samples,
+                                        gc.a0, gc.a13, gc.b1, gc.b2);
+                filter_biquad_1num_df2t(y_tmp1.data(), y_tmp2.data(), num_samples,
+                                        gc.a0, gc.a14, gc.b1, gc.b2);
+                for (usize f = 0u; f < g.num_frames; ++f) {
+                    const usize start = f * g.hop;
+                    f64 acc = 0.0;
+                    for (usize i = 0u; i < g.win_len; ++i) {
+                        acc += keel::abs(y_tmp2[start + i] * win[i]);
+                    }
+                    band_energy[b + f * num_bands] = acc;
+                }
+            }
+        }
+
+        KEEL_TRY(cepstral_coefficients(
+            MatRef<f64>(band_energy.as_ref(), num_bands, g.num_frames),
+            opts.num_coeffs, opts.rectification,
+            MutMatRef<f64>(cep.as_mut_ref(), g.num_frames, opts.num_coeffs),
+            scratch.allocator()));
+
+        f64* c_ch = coeffs_out.data() + ch * page_stride;
+        f64* d_ch = delta_out.empty() ? nullptr : (delta_out.data() + ch * page_stride);
+        f64* dd_ch = delta_delta_out.empty() ? nullptr : (delta_delta_out.data() + ch * page_stride);
+        KEEL_TRY(assemble_cepstral_and_deltas(
+            g.num_frames, opts.num_coeffs, g.num_cols, opts, cep.data(),
+            log_e.data(), c_ch, d_ch, dd_ch, scratch.allocator()));
     }
     return Error::ok();
 }
